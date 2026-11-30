@@ -74,8 +74,16 @@ final class PaymosPaymentHandler implements AsynchronousPaymentHandlerInterface,
 
     public function refund(string $refundId, Context $context): void
     {
-        if ($this->refundAdapter === null) { throw new \RuntimeException('refund_adapter_unavailable'); }
-        $this->refundAdapter->nativeFull($refundId, $context);
+        try {
+            if ($this->refundAdapter === null) {
+                throw new \RuntimeException('refund_adapter_unavailable');
+            }
+            $this->refundAdapter->nativeFull($refundId, $context);
+        } catch (PaymentException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw PaymentException::refundInterrupted($refundId, $e->getMessage(), $e);
+        }
     }
 
     public function pay(
@@ -170,7 +178,7 @@ final class PaymosPaymentHandler implements AsynchronousPaymentHandlerInterface,
         $orderArray = array(
             'transaction_id' => $transaction->getOrderTransaction()->getId(),
             'order_number' => (string) $order->getOrderNumber(),
-            'amount' => $transaction->getOrderTransaction()->getAmount()->getTotalPrice(),
+            'amount' => CheckoutProcessor::formatDecimal($transaction->getOrderTransaction()->getAmount()->getTotalPrice()),
             'currency' => $this->currencyIso($order),
             'customer_id' => $this->customerId($order),
             // The Shopware async return URL (carries the _sw_payment_token). Sent

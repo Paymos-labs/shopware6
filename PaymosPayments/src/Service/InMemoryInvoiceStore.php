@@ -101,6 +101,15 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
         }
     }
 
+    public function clearReturnUrl($transactionId)
+    {
+        foreach ($this->rows as $index => $row) {
+            if ((string) $row['transaction_id'] === (string) $transactionId) {
+                $this->rows[$index]['return_url'] = '';
+            }
+        }
+    }
+
     public function findUnpaidRecent($limit, $createdBeforeUnix)
     {
         $matches = array();

@@ -74,8 +74,17 @@ final class PaymosPaymentHandler67 extends AbstractPaymentHandler
 
     public function refund(RefundPaymentTransactionStruct $transaction, Context $context): void
     {
-        if ($this->refundAdapter === null) { throw new \RuntimeException('refund_adapter_unavailable'); }
-        $this->refundAdapter->nativeFull($transaction->getRefundId(), $context);
+        $refundId = $transaction->getRefundId();
+        try {
+            if ($this->refundAdapter === null) {
+                throw new \RuntimeException('refund_adapter_unavailable');
+            }
+            $this->refundAdapter->nativeFull($refundId, $context);
+        } catch (PaymentException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            throw PaymentException::refundInterrupted($refundId, $e->getMessage(), $e);
+        }
     }
 
     public function pay(

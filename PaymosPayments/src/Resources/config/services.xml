@@ -39,6 +39,8 @@
             <argument type="service" id="Shopware\Core\Checkout\Order\Aggregate\OrderTransaction\OrderTransactionStateHandler"/>
             <argument type="service" id="Doctrine\DBAL\Connection"/>
             <argument type="service" id="logger"/>
+            <argument type="service" id="order_transaction_capture.repository"/>
+            <argument type="service" id="PaymosPayments\Service\RefundWriteScope"/>
         </service>
 
         <!-- DBAL-backed invoice snapshot store. -->

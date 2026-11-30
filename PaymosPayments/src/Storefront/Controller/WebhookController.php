@@ -24,7 +24,7 @@ use Symfony\Component\Routing\Attribute\Route;
  *
  * @internal Plugin entry point; registered as a public service with setContainer.
  */
-#[Route(defaults: ['_routeScope' => ['storefront']])]
+#[Route(defaults: ['_routeScope' => ['storefront'], 'allow_maintenance' => true])]
 final class WebhookController extends StorefrontController
 {
     /** SystemConfigService key prefix for this plugin's admin settings. */
@@ -47,6 +47,7 @@ final class WebhookController extends StorefrontController
     #[Route(
         path: '/paymos/webhook',
         name: 'frontend.paymos.webhook',
+        defaults: ['allow_maintenance' => true],
         methods: ['POST']
     )]
     public function handle(Request $request): Response

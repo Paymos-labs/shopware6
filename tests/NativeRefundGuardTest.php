@@ -9,6 +9,7 @@ use PaymosPayments\Service\RefundWriteScope;
 use PaymosPayments\Service\ShopwareRefundGateway;
 use Shopware\Core\Defaults;
 use Shopware\Core\Framework\Context;
+use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\DeleteCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\InsertCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\UpdateCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Validation\PreWriteValidationEvent;
@@ -64,6 +65,13 @@ class SwGuardDal
             \Shopware\Core\Framework\DataAbstractionLayer\Write\WriteContext::createFromContext($context), $commands));
         foreach ($commands as $command) {
             $entity = $command->getEntityName();
+            if ($command instanceof DeleteCommand) {
+                $pk = $command->getPrimaryKey();
+                $rowKey = $this->db->key($pk['id'], $pk['version_id'] ?? hex2bin($context->getVersionId()));
+                unset($this->db->entities[$entity][$rowKey]);
+                $this->writes++;
+                continue;
+            }
             $row = array_merge($command->getPrimaryKey(), $command->getPayload());
             $old = $this->db->entities[$entity][$this->db->key($row['id'], $row['version_id'] ?? '')] ?? [];
             $this->db->put($entity, array_merge($old, $row));
@@ -327,11 +335,13 @@ function test_sw_native_guard_follows_explicit_versions_instead_of_live_rows()
     assertSameValue(1, $dal->writes, 'Other gateway in the referenced version is unaffected');
 }
 
-function test_sw_native_full_requires_existing_capture_before_any_write()
+function test_sw_native_full_lazily_creates_real_capture_after_verifying_paid_invoice()
 {
     list($db, $scope, $dal, $context) = sw_guard_fixture();
     unset($db->entities['order_transaction_capture'], $db->entities['order_transaction_capture_refund']);
-    $db->paymentRow = ['payment_key' => str_repeat('a', 32), 'amount' => '100.00', 'decimals' => '2',
+    $payment = str_repeat('a', 32);
+    $refundId = str_repeat('b', 32);
+    $db->paymentRow = ['payment_key' => $payment, 'amount' => '100.00', 'decimals' => '2',
         'currency' => 'USD', 'state' => 'paid', 'method' => 'paymos_crypto',
         'handler_identifier' => PaymosPaymentHandler::class,
         'paymos_invoice_id' => 'inv_123', 'project_id' => 'prj_123', 'environment' => 'sandbox',
@@ -341,13 +351,36 @@ function test_sw_native_full_requires_existing_capture_before_any_write()
         new SwGuardRepository($dal, 'order_transaction_capture_refund'), new SwGuardRefundStates($dal),
         new SwGuardPaymentStates($dal), $scope);
     $before = $db->entities;
-    sw_refund_throws(static function () use ($gateway) {
-        $gateway->prepareFull(str_repeat('a', 32), str_repeat('b', 32), [
-            'invoice_id' => 'inv_123', 'project_id' => 'prj_123', 'is_test' => true, 'status' => 'paid',
+    // Unverified invoice must still fail closed with zero native writes.
+    sw_refund_throws(static function () use ($gateway, $payment, $refundId) {
+        $gateway->prepareFull($payment, $refundId, [
+            'invoice_id' => 'inv_wrong', 'project_id' => 'prj_123', 'is_test' => true, 'status' => 'paid',
             'order' => ['external_id' => '10001_0', 'amount' => '100', 'currency' => 'USD']]);
-    }, 'refund_capture_missing');
-    assertSameValue($before, $db->entities, 'Missing capture leaves native history unchanged');
-    assertSameValue(0, $dal->writes, 'Missing capture refuses before native write');
+    }, 'refund_capture_payment_unverified');
+    assertSameValue($before, $db->entities, 'Unverified invoice leaves native history unchanged');
+    assertSameValue(0, $dal->writes, 'Unverified invoice refuses before native write');
+
+    // Verified paid invoice with no prior capture lazily creates a real random UUID v4
+    // capture (state = completed, externalReference = inv_123) AND the refund draft inside RefundWriteScope.
+    $db->refundRow = ['native_id' => $refundId, 'payment_key' => $payment,
+        'capture_id' => '', 'refund_amount' => '100', 'capture_amount' => '100',
+        'capture_state' => 'completed', 'refund_price' => '{"totalPrice":100}', 'capture_price' => '{"totalPrice":100}'];
+    $row = $gateway->prepareFull($payment, $refundId, [
+        'invoice_id' => 'inv_123', 'project_id' => 'prj_123', 'is_test' => true, 'status' => 'paid',
+        'order' => ['external_id' => '10001_0', 'amount' => '100', 'currency' => 'USD']]);
+    assertSameValue(2, $dal->writes, 'Verified prepareFull writes both the real capture and the refund draft');
+    $createdCaptures = array_values($db->entities['order_transaction_capture'] ?? []);
+    assertSameValue(1, count($createdCaptures), 'Exactly one order_transaction_capture created');
+    $createdCaptureId = bin2hex($createdCaptures[0]['id']);
+    assertSameValue(32, strlen($createdCaptureId), 'Capture ID is a 32-char hex UUID');
+    assertFalseValue(ShopwareRefundGateway::isLegacySyntheticCapture($payment, $createdCaptureId), 'Capture ID is random UUID v4, never legacy synthetic hash');
+    assertSameValue('inv_123', $createdCaptures[0]['external_reference'], 'Capture externalReference records paymos_invoice_id');
+    assertSameValue(hex2bin(array_search('completed', $db->states, true)), $createdCaptures[0]['state_id'], 'Capture state is completed');
+    assertSameValue(['totalPrice' => 100], $createdCaptures[0]['amount'], 'Capture amount mirrors order_transaction amount');
+    $createdRefunds = array_values($db->entities['order_transaction_capture_refund'] ?? []);
+    assertSameValue(1, count($createdRefunds), 'Exactly one order_transaction_capture_refund created');
+    assertSameValue($createdCaptureId, bin2hex($createdRefunds[0]['capture_id']), 'Refund points at the newly created real capture');
+    assertSameValue($refundId, $row['native_id'], 'prepareFull returns the created refund row');
 }
 
 function test_sw_native_full_rejects_known_legacy_capture_before_new_write()

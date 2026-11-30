@@ -16,7 +16,7 @@ asla karar vermez.
 
 `PaymosPayments/composer.json` dosyasında tanımlıdır:
 
-- `shopware/core`: `~6.5.7 || ~6.6.0 || ~6.7.0` — Shopware 6.5.7 ve sonraki 6.5 yamaları, 6.6
+- `shopware/core`: `~6.5.8 || ~6.6.0 || ~6.7.0` — Shopware 6.5.8 ve sonraki 6.5 yamaları, 6.6
   serisinin tamamı ve 6.7
 - `php`: `>=8.2`
 - HTTPS üzerinde çalışan bir vitrin; düz HTTP temel URL ile bağlantı reddedilir

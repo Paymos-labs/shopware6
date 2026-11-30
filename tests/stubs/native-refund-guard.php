@@ -24,6 +24,13 @@ namespace Shopware\Core\Framework\DataAbstractionLayer\Write\Command {
 
     class InsertCommand extends WriteCommand {}
     class UpdateCommand extends WriteCommand {}
+    class DeleteCommand extends WriteCommand
+    {
+        public function __construct($entity, array $primaryKey)
+        {
+            parent::__construct($entity, [], $primaryKey);
+        }
+    }
 }
 
 namespace Shopware\Core\Framework\DataAbstractionLayer\Write {

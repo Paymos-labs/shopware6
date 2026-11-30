@@ -36,7 +36,7 @@ final class FinalizeDecision
     const LEAVE_OPEN = 'leave-open';
 
     /** Shopware technical state names that mean "at or past paid" (matches OrderMapper). */
-    private static $paidStates = array('paid', 'refunded', 'refunded_partially');
+    private static $paidStates = array('paid', 'refunded', 'refunded_partially', 'chargeback');
 
     /** Shopware technical state names that mean the transaction failed. */
     private static $failedStates = array('failed');
@@ -60,15 +60,18 @@ final class FinalizeDecision
             return self::COMPLETE;
         }
 
-        if ($cancel) {
-            return self::CANCEL;
-        }
-
+        // Check terminal failed/cancelled states BEFORE $cancel: Shopware has no
+        // failed -> cancelled transition, so returning CANCEL on an already-failed
+        // transaction makes PaymentProcessor throw IllegalTransitionException.
         if (in_array($currentState, self::$failedStates, true)) {
             return self::FAIL;
         }
 
         if (in_array($currentState, self::$cancelledStates, true)) {
+            return self::CANCEL;
+        }
+
+        if ($cancel) {
             return self::CANCEL;
         }
 

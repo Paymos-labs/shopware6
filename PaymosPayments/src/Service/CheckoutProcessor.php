@@ -85,7 +85,8 @@ final class CheckoutProcessor
 
         // The order transaction amount is the figure the buyer must pay; it is
         // already denominated in the order currency.
-        $amount = $this->formatAmount($this->field($order, 'amount'));
+        $rawAmount = array_key_exists('amount', $order) ? self::formatDecimal($order['amount']) : '';
+        $amount = $this->formatAmount($rawAmount);
         $currency = strtoupper($this->field($order, 'currency'));
         if ($currency === '') {
             throw new \RuntimeException('Shopware order currency is missing.');
@@ -407,6 +408,72 @@ final class CheckoutProcessor
     }
 
     /**
+     * Format a string/int/float monetary amount into a plain decimal string
+     * without scientific notation (PHP casts floats < 1e-4 to e.g. "5.0E-5").
+     *
+     * @param mixed $amount
+     */
+    public static function formatDecimal($amount): string
+    {
+        if (is_string($amount)) {
+            $trimmed = trim($amount);
+            if ($trimmed === '') {
+                return '';
+            }
+            if (stripos($trimmed, 'e') !== false && is_numeric($trimmed)) {
+                return self::expandScientificDecimal($trimmed);
+            }
+            return $trimmed;
+        }
+        if (is_int($amount)) {
+            return (string) $amount;
+        }
+        if (is_float($amount) && is_finite($amount)) {
+            $str = (string) $amount;
+            if (stripos($str, 'e') === false) {
+                return $str;
+            }
+            return self::expandScientificDecimal($str);
+        }
+
+        return '';
+    }
+
+    private static function expandScientificDecimal(string $value): string
+    {
+        if (!preg_match('/^([+-]?)([0-9]+)(?:\.([0-9]*))?[eE]([+-]?[0-9]+)$/D', $value, $matches)) {
+            return $value;
+        }
+        $sign = $matches[1] === '-' ? '-' : '';
+        $intPart = $matches[2];
+        $fracPart = $matches[3];
+        $exp = (int) $matches[4] - strlen($fracPart);
+        if (abs($exp) > 100) {
+            return '';
+        }
+
+        $digits = ltrim($intPart . $fracPart, '0');
+        if ($digits === '') {
+            return '0';
+        }
+
+        if ($exp >= 0) {
+            return $sign . $digits . str_repeat('0', $exp);
+        }
+
+        $pointPos = strlen($digits) + $exp;
+        if ($pointPos > 0) {
+            $whole = substr($digits, 0, $pointPos);
+            $frac = rtrim(substr($digits, $pointPos), '0');
+        } else {
+            $whole = '0';
+            $frac = rtrim(str_repeat('0', -$pointPos) . $digits, '0');
+        }
+
+        return $frac === '' ? ($sign . $whole) : ($sign . $whole . '.' . $frac);
+    }
+
+    /**
      * @param mixed $unitAmount
      * @return string|null
      */
@@ -419,15 +486,8 @@ final class CheckoutProcessor
             return (string) $unitAmount;
         }
         if (is_float($unitAmount) && is_finite($unitAmount)) {
-            $str = (string) $unitAmount;
-            if (stripos($str, 'e') === false) {
-                return $str;
-            }
-            if (abs($unitAmount) < 1.0) {
-                $formatted = rtrim(rtrim(sprintf('%.18F', $unitAmount), '0'), '.');
-                return $formatted === '-0' ? '0' : $formatted;
-            }
-            return number_format($unitAmount, 0, '.', '');
+            $formatted = self::formatDecimal($unitAmount);
+            return $formatted === '' ? null : $formatted;
         }
 
         return null;

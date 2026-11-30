@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PaymosPayments\Service;
 
 use Doctrine\DBAL\Connection;
+use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\DeleteCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\InsertCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Command\UpdateCommand;
 use Shopware\Core\Framework\DataAbstractionLayer\Write\Validation\PreWriteValidationEvent;
@@ -33,8 +34,18 @@ final class NativeRefundGuard
         $version = hex2bin($context->getVersionId());
         $pending = [];
         $commands = [];
+        $deletes = [];
         $histories = [];
         foreach ($event->getCommands() as $command) {
+            if ($command instanceof DeleteCommand) {
+                $entity = $command->getEntityName();
+                if (!in_array($entity, [self::CAPTURE, self::REFUND, self::POSITION], true)) { continue; }
+                $primaryKey = $command->getPrimaryKey();
+                if (!isset($primaryKey['id'])) { continue; }
+                $rowVersion = $primaryKey['version_id'] ?? $version;
+                $deletes[] = [$entity, $primaryKey['id'], $rowVersion];
+                continue;
+            }
             if (!$command instanceof InsertCommand && !$command instanceof UpdateCommand) { continue; }
             $entity = $command->getEntityName();
             if ($entity === 'state_machine_history' && $command instanceof InsertCommand) {
@@ -53,6 +64,12 @@ final class NativeRefundGuard
         }
 
         $stored = [];
+        foreach ($deletes as [$entity, $id, $rowVersion]) {
+            if ($this->isPaymos($entity, $id, $rowVersion, [], $stored)
+                || $this->isPaymos($entity, $id, $rowVersion, $pending, $stored)) {
+                $this->deny();
+            }
+        }
         // The registry commits history before updating the entity's state.
         foreach ($histories as $history) {
             $entity = $history['entity_name'] ?? '';

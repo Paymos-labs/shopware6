@@ -38,7 +38,7 @@ use Symfony\Component\Routing\Attribute\Route;
  *
  * @internal Plugin entry point; registered as a public service with setContainer.
  */
-#[Route(defaults: ['_routeScope' => ['storefront']])]
+#[Route(defaults: ['_routeScope' => ['storefront'], 'allow_maintenance' => true])]
 final class PaymosReturnController extends StorefrontController
 {
     /** @var InvoiceStoreInterface */
@@ -60,6 +60,7 @@ final class PaymosReturnController extends StorefrontController
     #[Route(
         path: '/paymos/return',
         name: 'frontend.paymos.return',
+        defaults: ['allow_maintenance' => true],
         methods: ['GET']
     )]
     public function handle(Request $request, SalesChannelContext $salesChannelContext): RedirectResponse
@@ -108,7 +109,16 @@ final class PaymosReturnController extends StorefrontController
                 return '';
             }
 
-            return (string) $row['return_url'];
+            $returnUrl = trim((string) $row['return_url']);
+            if ($returnUrl === '') {
+                return '';
+            }
+
+            // Clear once consumed so Shopware's single-use _sw_payment_token is
+            // never replayed on a subsequent return visit.
+            $this->invoiceStore->clearReturnUrl($transactionId);
+
+            return $returnUrl;
         } catch (\Throwable $e) {
             return '';
         }

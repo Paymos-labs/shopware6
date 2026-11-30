@@ -16,7 +16,7 @@ del comprador a la tienda nunca decide el estado.
 
 Declarados en `PaymosPayments/composer.json`:
 
-- `shopware/core`: `~6.5.7 || ~6.6.0 || ~6.7.0` — Shopware 6.5.7 y parches posteriores de 6.5, toda
+- `shopware/core`: `~6.5.8 || ~6.6.0 || ~6.7.0` — Shopware 6.5.8 y parches posteriores de 6.5, toda
   la rama 6.6 y 6.7
 - `php`: `>=8.2`
 - Una tienda sobre HTTPS; la conexión se rechaza en una URL base HTTP sin cifrar

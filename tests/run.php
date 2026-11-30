@@ -63,6 +63,7 @@ $testFiles = array(
     __DIR__ . '/StorefrontReviewPageTest.php',
     __DIR__ . '/RefundAdapterTest.php',
     __DIR__ . '/NativeRefundGuardTest.php',
+    __DIR__ . '/Audit23RegressionsTest.php',
 );
 
 foreach ($testFiles as $file) {

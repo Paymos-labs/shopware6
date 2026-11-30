@@ -16,7 +16,7 @@ sobald die Transaktion On-Chain bestätigt wurde. Die Rückkehr in den Shop ents
 
 Deklariert in `PaymosPayments/composer.json`:
 
-- `shopware/core`: `~6.5.7 || ~6.6.0 || ~6.7.0` — Shopware 6.5.7 sowie spätere 6.5-Patches, die
+- `shopware/core`: `~6.5.8 || ~6.6.0 || ~6.7.0` — Shopware 6.5.8 sowie spätere 6.5-Patches, die
   gesamte 6.6-Reihe und 6.7
 - `php`: `>=8.2`
 - Eine Storefront über HTTPS; bei einer reinen HTTP-Basis-URL wird das Verbinden abgelehnt

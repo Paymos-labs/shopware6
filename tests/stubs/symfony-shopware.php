@@ -2,6 +2,20 @@
 
 declare(strict_types=1);
 
+namespace Doctrine\DBAL {
+    if (!enum_exists(ArrayParameterType::class) && !class_exists(ArrayParameterType::class)) {
+        // Mirror Doctrine DBAL 4 (Shopware 6.7): ArrayParameterType is a backed enum
+        // and Connection::PARAM_STR_ARRAY no longer exists.
+        enum ArrayParameterType: int
+        {
+            case INTEGER = 101;
+            case STRING = 102;
+            case ASCII = 103;
+            case BINARY = 104;
+        }
+    }
+}
+
 namespace Symfony\Bundle\FrameworkBundle\Controller {
     if (!class_exists(AbstractController::class)) {
         class AbstractController
@@ -49,6 +63,19 @@ namespace Shopware\Core\Framework {
     if (!class_exists(Plugin::class)) {
         class Plugin
         {
+            /** @var mixed */
+            protected $container;
+
+            public function setContainer($container): void
+            {
+                $this->container = $container;
+            }
+
+            public function install(\Shopware\Core\Framework\Plugin\Context\InstallContext $installContext): void {}
+            public function update(\Shopware\Core\Framework\Plugin\Context\UpdateContext $updateContext): void {}
+            public function activate(\Shopware\Core\Framework\Plugin\Context\ActivateContext $activateContext): void {}
+            public function deactivate(\Shopware\Core\Framework\Plugin\Context\DeactivateContext $deactivateContext): void {}
+            public function uninstall(\Shopware\Core\Framework\Plugin\Context\UninstallContext $uninstallContext): void {}
         }
     }
 }
@@ -115,6 +142,7 @@ namespace Shopware\Core\Checkout\Payment {
             const PAYMENT_ASYNC_PROCESS_INTERRUPTED = 'CHECKOUT__ASYNC_PAYMENT_PROCESS_INTERRUPTED';
             const PAYMENT_ASYNC_FINALIZE_INTERRUPTED = 'CHECKOUT__ASYNC_PAYMENT_FINALIZE_INTERRUPTED';
             const PAYMENT_CUSTOMER_CANCELED_EXTERNAL = 'CHECKOUT__CUSTOMER_CANCELED_EXTERNAL_PAYMENT';
+            const PAYMENT_REFUND_INTERRUPTED = 'CHECKOUT__REFUND_PROCESS_INTERRUPTED';
 
             /** @var int */
             protected $statusCode;
@@ -146,6 +174,11 @@ namespace Shopware\Core\Checkout\Payment {
             public static function customerCanceled(string $orderTransactionId, string $additionalInformation, ?\Throwable $e = null): self
             {
                 return new self(400, self::PAYMENT_CUSTOMER_CANCELED_EXTERNAL, 'The customer canceled the external payment process. {{ additionalInformation }}', array('additionalInformation' => $additionalInformation, 'orderTransactionId' => $orderTransactionId), $e);
+            }
+
+            public static function refundInterrupted(string $refundId, string $errorMessage, ?\Throwable $e = null): self
+            {
+                return new self(400, self::PAYMENT_REFUND_INTERRUPTED, 'The refund process was interrupted due to the following error:' . \PHP_EOL . '{{ errorMessage }}', array('errorMessage' => $errorMessage, 'refundId' => $refundId), $e);
             }
 
             public function getErrorCode(): string
@@ -256,6 +289,12 @@ namespace Shopware\Core\Framework\DataAbstractionLayer\Search {
     if (!class_exists(Criteria::class)) {
         class Criteria
         {
+            public $filters = [];
+            public $limit = null;
+            public $associations = [];
+            public function addFilter($filter) { $this->filters[] = $filter; return $this; }
+            public function setLimit($limit) { $this->limit = $limit; return $this; }
+            public function addAssociation($assoc) { $this->associations[] = $assoc; return $this; }
         }
     }
 }
@@ -264,6 +303,9 @@ namespace Shopware\Core\Framework\DataAbstractionLayer\Search\Filter {
     if (!class_exists(EqualsFilter::class)) {
         class EqualsFilter
         {
+            public $field;
+            public $value;
+            public function __construct($field = '', $value = null) { $this->field = $field; $this->value = $value; }
         }
     }
 }
@@ -304,6 +346,10 @@ namespace Shopware\Storefront\Controller {
     if (!class_exists(StorefrontController::class)) {
         class StorefrontController
         {
+            protected function generateUrl(string $route, array $parameters = []): string
+            {
+                return '/' . str_replace('.', '/', $route);
+            }
         }
     }
 }
@@ -312,21 +358,43 @@ namespace Shopware\Core\Framework\Plugin\Context {
     if (!class_exists(InstallContext::class)) {
         class InstallContext
         {
+            private $context;
+            public function __construct(?\Shopware\Core\Framework\Context $context = null) { $this->context = $context ?: \Shopware\Core\Framework\Context::createDefaultContext(); }
+            public function getContext(): \Shopware\Core\Framework\Context { return $this->context; }
+        }
+    }
+    if (!class_exists(UpdateContext::class)) {
+        class UpdateContext
+        {
+            private $context;
+            public function __construct(?\Shopware\Core\Framework\Context $context = null) { $this->context = $context ?: \Shopware\Core\Framework\Context::createDefaultContext(); }
+            public function getContext(): \Shopware\Core\Framework\Context { return $this->context; }
         }
     }
     if (!class_exists(UninstallContext::class)) {
         class UninstallContext
         {
+            private $context;
+            private $keepUserData;
+            public function __construct(?\Shopware\Core\Framework\Context $context = null, bool $keepUserData = false) { $this->context = $context ?: \Shopware\Core\Framework\Context::createDefaultContext(); $this->keepUserData = $keepUserData; }
+            public function getContext(): \Shopware\Core\Framework\Context { return $this->context; }
+            public function keepUserData(): bool { return $this->keepUserData; }
         }
     }
     if (!class_exists(ActivateContext::class)) {
         class ActivateContext
         {
+            private $context;
+            public function __construct(?\Shopware\Core\Framework\Context $context = null) { $this->context = $context ?: \Shopware\Core\Framework\Context::createDefaultContext(); }
+            public function getContext(): \Shopware\Core\Framework\Context { return $this->context; }
         }
     }
     if (!class_exists(DeactivateContext::class)) {
         class DeactivateContext
         {
+            private $context;
+            public function __construct(?\Shopware\Core\Framework\Context $context = null) { $this->context = $context ?: \Shopware\Core\Framework\Context::createDefaultContext(); }
+            public function getContext(): \Shopware\Core\Framework\Context { return $this->context; }
         }
     }
 }
@@ -354,7 +422,20 @@ namespace Symfony\Component\HttpFoundation {
         class Request
         {
             private $body;
-            public function __construct($body = '') { $this->body = $body; }
+            public $query;
+            public function __construct($body = '', array $query = [])
+            {
+                $this->body = $body;
+                $this->query = new class($query) {
+                    private $data;
+                    public function __construct(array $data) { $this->data = $data; }
+                    public function getBoolean(string $key, bool $default = false): bool
+                    {
+                        return isset($this->data[$key]) ? filter_var($this->data[$key], FILTER_VALIDATE_BOOL) : $default;
+                    }
+                    public function get(string $key, $default = null) { return $this->data[$key] ?? $default; }
+                };
+            }
             public function getContent() { return $this->body; }
         }
     }

@@ -17,7 +17,9 @@ use Shopware\Core\Framework\Plugin\Context\ActivateContext;
 use Shopware\Core\Framework\Plugin\Context\DeactivateContext;
 use Shopware\Core\Framework\Plugin\Context\InstallContext;
 use Shopware\Core\Framework\Plugin\Context\UninstallContext;
+use Shopware\Core\Framework\Plugin\Context\UpdateContext;
 use Shopware\Core\Framework\Plugin\Util\PluginIdProvider;
+use Shopware\Core\System\SystemConfig\SystemConfigService;
 use Symfony\Component\Config\FileLocator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\XmlFileLoader;
@@ -95,6 +97,12 @@ class PaymosPayments extends Plugin
         $this->upsertPaymentMethod($installContext->getContext());
     }
 
+    public function update(UpdateContext $updateContext): void
+    {
+        parent::update($updateContext);
+        $this->upsertPaymentMethod($updateContext->getContext());
+    }
+
     public function activate(ActivateContext $activateContext): void
     {
         // Re-run the upsert: on a store that was upgraded across a Shopware major
@@ -130,6 +138,30 @@ class PaymosPayments extends Plugin
         $connection = $this->container->get('Doctrine\\DBAL\\Connection');
         $connection->executeStatement('DROP TABLE IF EXISTS `paymos_payment_event`');
         $connection->executeStatement('DROP TABLE IF EXISTS `paymos_payment_invoice`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `paymos_refund_observation`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `paymos_refund_projection`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `paymos_refund_intent`');
+        $connection->executeStatement('DROP TABLE IF EXISTS `paymos_refund_installation`');
+
+        $setId = $connection->fetchOne(
+            'SELECT `id` FROM `custom_field_set` WHERE `name` = ?',
+            ['paymos_payment_observation']
+        );
+        if (is_string($setId) && $setId !== '') {
+            $connection->executeStatement('DELETE FROM `custom_field` WHERE `set_id` = ?', [$setId]);
+            $connection->executeStatement('DELETE FROM `custom_field_set_relation` WHERE `set_id` = ?', [$setId]);
+            $connection->executeStatement('DELETE FROM `custom_field_set` WHERE `id` = ?', [$setId]);
+        }
+
+        if ($this->container->has(SystemConfigService::class)) {
+            /** @var SystemConfigService $systemConfig */
+            $systemConfig = $this->container->get(SystemConfigService::class);
+            $systemConfig->delete('PaymosPayments.config.credentialsEnvelope');
+            $systemConfig->delete('PaymosPayments.config.connectStateEnvelope');
+        }
+        $connection->executeStatement(
+            "DELETE FROM `system_config` WHERE `configuration_key` IN ('PaymosPayments.config.credentialsEnvelope', 'PaymosPayments.config.connectStateEnvelope')"
+        );
     }
 
     private function upsertPaymentMethod(Context $context): void

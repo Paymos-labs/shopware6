@@ -350,14 +350,13 @@ final class FakeShopwareGateway implements PaymosPayments\Service\ShopwareGatewa
             $this->failBeforePayment = false;
             throw new RuntimeException('Failure before CMS payment');
         }
-        // Shopware: open/in_progress -> paid is legal; paid -> paid is an
-        // UnnecessaryTransition the state handler swallows as a no-op; from any
-        // other terminal state (cancelled/failed) -> paid throws.
+        // Real Shopware 6 OrderTransactionStates: open/in_progress/authorized/reminded/paid_partially -> paid is legal;
+        // paid -> paid is an UnnecessaryTransition no-op; cancelled/failed/refunded/chargeback -> paid throws.
         $current = $this->transactionState($transactionId);
         if ($current === 'paid') {
             return;
         }
-        $this->assertTransitionAllowed($current, 'paid', array('open', 'in_progress'));
+        $this->assertTransitionAllowed($current, 'paid', array('open', 'in_progress', 'authorized', 'reminded', 'paid_partially'));
         $this->record('paid', $transactionId);
         $this->states[(string) $transactionId] = 'paid';
         if ($this->failAfterPayment) {
@@ -372,7 +371,8 @@ final class FakeShopwareGateway implements PaymosPayments\Service\ShopwareGatewa
         if ($current === 'cancelled') {
             return;
         }
-        $this->assertTransitionAllowed($current, 'cancelled', array('open', 'in_progress'));
+        // Real Shopware 6: cancel is legal from open/in_progress/authorized; illegal from failed/reminded/paid_partially/paid/refunded/chargeback.
+        $this->assertTransitionAllowed($current, 'cancelled', array('open', 'in_progress', 'authorized'));
         $this->record('cancelled', $transactionId);
         $this->states[(string) $transactionId] = 'cancelled';
     }
@@ -383,14 +383,21 @@ final class FakeShopwareGateway implements PaymosPayments\Service\ShopwareGatewa
         if ($current === 'failed') {
             return;
         }
-        $this->assertTransitionAllowed($current, 'failed', array('open', 'in_progress'));
+        // Real Shopware 6: fail is legal from open/in_progress/authorized; illegal from cancelled/reminded/paid_partially/paid/refunded/chargeback.
+        $this->assertTransitionAllowed($current, 'failed', array('open', 'in_progress', 'authorized'));
         $this->record('failed', $transactionId);
         $this->states[(string) $transactionId] = 'failed';
     }
 
     public function reopen($transactionId)
     {
-        // reopen is legal from cancelled/failed/in_progress (and a no-op from open).
+        $current = $this->transactionState($transactionId);
+        if ($current === 'open') {
+            return;
+        }
+        // Real Shopware 6: reopen is legal from cancelled/failed/in_progress/reminded/paid/paid_partially/refunded_partially;
+        // ILLEGAL from refunded, authorized, or chargeback!
+        $this->assertTransitionAllowed($current, 'open', array('cancelled', 'failed', 'in_progress', 'reminded', 'paid', 'paid_partially', 'refunded_partially'));
         $this->record('reopen', $transactionId);
         $this->states[(string) $transactionId] = 'open';
     }

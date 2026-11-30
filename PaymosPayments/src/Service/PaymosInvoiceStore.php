@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PaymosPayments\Service;
 
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 
 /**
@@ -106,7 +107,7 @@ final class PaymosInvoiceStore implements InvoiceStoreInterface
 
     public function save(array $row)
     {
-        $now = date('Y-m-d H:i:s');
+        $now = gmdate('Y-m-d H:i:s');
         $data = array(
             'transaction_id' => (string) $row['transaction_id'],
             'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
@@ -148,7 +149,16 @@ final class PaymosInvoiceStore implements InvoiceStoreInterface
         $this->connection->executeStatement(
             "UPDATE `paymos_payment_invoice` SET `status` = :status, `updated_at` = :now "
             . "WHERE `paymos_invoice_id` = :id AND `status` NOT IN ('paid','paid_over','underpaid','expired','cancelled')",
-            array('status' => (string) $status, 'now' => date('Y-m-d H:i:s'), 'id' => (string) $paymosInvoiceId)
+            array('status' => (string) $status, 'now' => gmdate('Y-m-d H:i:s'), 'id' => (string) $paymosInvoiceId)
+        );
+    }
+
+    public function clearReturnUrl($transactionId)
+    {
+        $this->connection->executeStatement(
+            "UPDATE `paymos_payment_invoice` SET `return_url` = '', `updated_at` = :now "
+            . "WHERE `transaction_id` = :id AND `return_url` IS NOT NULL AND `return_url` <> ''",
+            array('now' => gmdate('Y-m-d H:i:s'), 'id' => (string) $transactionId)
         );
     }
 
@@ -164,6 +174,12 @@ final class PaymosInvoiceStore implements InvoiceStoreInterface
             $limit = 200;
         }
 
+        // DBAL 4 (Shopware 6.7) removed Connection::PARAM_STR_ARRAY in favour of
+        // ArrayParameterType::STRING (also available in DBAL 3.6+ / Shopware 6.5.8+ & 6.6).
+        $strArrayType = defined(ArrayParameterType::class . '::STRING')
+            ? ArrayParameterType::STRING
+            : constant(Connection::class . '::PARAM_STR_ARRAY');
+
         $rows = $this->connection->fetchAllAssociative(
             'SELECT * FROM `paymos_payment_invoice` '
             . 'WHERE `status` NOT IN (:terminal) '
@@ -171,9 +187,9 @@ final class PaymosInvoiceStore implements InvoiceStoreInterface
             . 'ORDER BY `id` DESC LIMIT ' . $limit,
             array(
                 'terminal' => self::TERMINAL_STATUSES,
-                'cutoff' => date('Y-m-d H:i:s', (int) $createdBeforeUnix),
+                'cutoff' => gmdate('Y-m-d H:i:s', (int) $createdBeforeUnix),
             ),
-            array('terminal' => Connection::PARAM_STR_ARRAY)
+            array('terminal' => $strArrayType)
         );
 
         return is_array($rows) ? $rows : array();

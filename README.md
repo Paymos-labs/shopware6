@@ -15,7 +15,7 @@ signed webhook once the transfer confirms on-chain. The buyer's return to the sh
 
 Declared in `PaymosPayments/composer.json`:
 
-- `shopware/core`: `~6.5.7 || ~6.6.0 || ~6.7.0` — Shopware 6.5.7 and later 6.5 patches, the whole
+- `shopware/core`: `~6.5.8 || ~6.6.0 || ~6.7.0` — Shopware 6.5.8 and later 6.5 patches, the whole
   6.6 line, and 6.7
 - `php`: `>=8.2`
 - A storefront on HTTPS; connecting is refused on a plain-HTTP base URL

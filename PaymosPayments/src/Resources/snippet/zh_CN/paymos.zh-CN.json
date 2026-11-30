@@ -1,8 +1,8 @@
 {
     "paymosPayments": {
         "reviewRequired": {
-            "heading": "This order needs review",
-            "message": "The store needs to review this order before payment can continue. Please contact the store."
+            "heading": "此订单需要审核",
+            "message": "继续付款前，商店需要审核此订单。请联系商店客服。"
         }
     }
 }

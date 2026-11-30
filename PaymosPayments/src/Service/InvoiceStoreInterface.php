@@ -60,6 +60,14 @@ interface InvoiceStoreInterface
     public function updateStatus($paymosInvoiceId, $status);
 
     /**
+     * Clear any snapshotted return_url for a transaction once the storefront
+     * return bridge has consumed it so single-use payment tokens are not replayed.
+     *
+     * @param string $transactionId
+     */
+    public function clearReturnUrl($transactionId);
+
+    /**
      * Snapshots that are not in a terminal Paymos status and were created before
      * the given cutoff — candidates for reconciliation.
      *

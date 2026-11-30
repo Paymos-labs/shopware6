@@ -25,7 +25,7 @@ use Paymos\Webhook\WebhookEvent;
 final class OrderMapper
 {
     /** Shopware technical state names that mean "at or past paid". */
-    private const PAID_STATES = array('paid', 'refunded', 'refunded_partially');
+    private const PAID_STATES = array('paid', 'refunded', 'refunded_partially', 'chargeback');
 
     /**
      * All terminal order-transaction states. The Shopware state machine has no
@@ -35,7 +35,7 @@ final class OrderMapper
      * handled explicitly — never blindly forwarded to the state handler (that 400s
      * and the server retries forever).
      */
-    private const TERMINAL_STATES = array('paid', 'refunded', 'refunded_partially', 'cancelled', 'failed');
+    private const TERMINAL_STATES = array('paid', 'refunded', 'refunded_partially', 'chargeback', 'cancelled', 'failed');
 
     /** @var ShopwareGatewayInterface */
     private $gateway;
@@ -113,19 +113,25 @@ final class OrderMapper
 
         if ($action === StatusMapper::ACTION_FAIL_ORDER) {
             // Never attempt a cross-terminal transition (cancelled -> fail is illegal
-            // and would throw -> 400 -> retry loop). The order already reached a
-            // terminal state; leave it.
-            if ($this->isTerminal($currentState)) {
+            // and would throw -> 400 -> retry loop) and never fail paid_partially
+            // (no legal transition and partial money is already recorded).
+            if ($this->isTerminal($currentState) || $currentState === 'paid_partially') {
                 return false;
+            }
+            if ($currentState === 'reminded') {
+                $this->gateway->reopen($transactionId);
             }
             $this->gateway->markFailed($transactionId);
             return false;
         }
 
         if ($action === StatusMapper::ACTION_CANCEL_ORDER) {
-            // Same: failed -> cancel is illegal. Don't cross terminal states.
-            if ($this->isTerminal($currentState)) {
+            // Same: failed -> cancel is illegal and paid_partially must not be cancelled.
+            if ($this->isTerminal($currentState) || $currentState === 'paid_partially') {
                 return false;
+            }
+            if ($currentState === 'reminded') {
+                $this->gateway->reopen($transactionId);
             }
             $this->gateway->markCancelled($transactionId);
             return false;
@@ -149,10 +155,13 @@ final class OrderMapper
      */
     private function amountSafe(WebhookEvent $event, array $row, array $currentOrder)
     {
+        $currentAmount = array_key_exists('amount', $currentOrder)
+            ? CheckoutProcessor::formatDecimal($currentOrder['amount'])
+            : '';
         return AmountGuard::isSafeToComplete(
             $row['amount'],
             $row['currency'],
-            isset($currentOrder['amount']) ? (string) $currentOrder['amount'] : '',
+            $currentAmount,
             isset($currentOrder['currency']) ? (string) $currentOrder['currency'] : '',
             $event->orderAmount(),
             $event->orderCurrency()
@@ -182,11 +191,9 @@ final class OrderMapper
     {
         // "open" is already the awaiting state and needs no transition. A `paid`
         // transaction can never reach here for a downgrade action — the roll-back
-        // guard returns early for paid + confirming/awaiting. So the only states
-        // left to reopen are cancelled/failed (a reorg regression recovering an
-        // expired/underpaid invoice back to awaiting — cancelled/failed -> open is
-        // a legal Shopware transition) or an advanced in-flight state.
-        if ($currentState !== '' && $currentState !== 'open' && $currentState !== 'in_progress') {
+        // guard returns early for paid + confirming/awaiting. Shopware also has
+        // no `reopen` transition from `authorized`.
+        if ($currentState !== '' && $currentState !== 'open' && $currentState !== 'in_progress' && $currentState !== 'authorized') {
             $this->gateway->reopen($transactionId);
         }
     }

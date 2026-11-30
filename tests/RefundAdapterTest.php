@@ -61,7 +61,7 @@ class SwRefundNative implements ShopwareRefundGatewayInterface
         if ($this->partial || $this->ambiguous) { return 'refund_native_snapshot_changed'; }
         if ($intent->mode() === 'full') {
             if ($intent->fullDraft()['amount_minor'] !== $this->row['amount_minor']) { return 'refund_native_snapshot_changed'; }
-            $expected = $projected && $this->db->native['refund_state'] === 'completed' ? 'refunded' : 'paid';
+            $expected = $projected ? 'refunded' : 'paid';
             if ($this->db->native['state'] !== $expected) { return 'refund_manual_native_change'; }
         }
         return null;
@@ -75,9 +75,6 @@ class SwRefundNative implements ShopwareRefundGatewayInterface
             if ($this->db->native['documents'] === 0) { $this->db->native['documents']++; }
             $this->db->native['refunded'] = '10000';
             $this->db->native['state'] = 'refunded';
-        } elseif ($this->db->native['state'] === 'refunded') {
-            $this->db->native['state'] = 'paid';
-            $this->db->native['refunded'] = '0';
         }
         if ($this->crash) { throw new RuntimeException('native write interrupted'); }
     }
@@ -207,8 +204,9 @@ function test_sw_refund_over20_then_full100_reorg_recompletion()
     $http->withdrawals[$full['withdrawal_id']]['status'] = 'signed';
     $adapter->reconcile($full['operation_id']);
     assertSameValue('in_progress', $db->native['refund_state'], 'Rewind uses same native refund');
-    assertSameValue('paid', $db->native['state'], 'Aggregate payment projection follows current cash');
+    assertSameValue('refunded', $db->native['state'], 'Shopware order_transaction stays refunded during cash rewind (no illegal reopen from refunded)');
     assertSameValue('native_review', $store->getIntent($full['operation_id'])->projectionState(), 'Cash warning');
+    assertSameValue('cash_rewound', $store->getIntent($full['operation_id'])->toArray()['review_reason'], 'Rewind records cash_rewound reason');
     $http->withdrawals[$full['withdrawal_id']]['status'] = 'completed';
     assertSameValue('resume_recovery', $adapter->reconcile($full['operation_id']), 'Exact marker recovery');
     assertSameValue('completed', $db->native['refund_state'], 'Same refund completes again');
@@ -420,7 +418,7 @@ function test_sw_refund_production_gateway_preflight_partial_history_and_scoped_
     $gateway->transition($intent, 'in_progress', $context);
     $gateway->transition($intent, 'completed', $context);
     assertSameValue(['process', 'complete', 'reopen', 'process', 'complete'], array_column($states->calls, 0), 'Native reorg/recomplete preserves UUID');
-    assertSameValue(['refunded', 'open', 'paid', 'refunded'], $paymentStates->calls, 'Aggregate tracks current completed total');
+    assertSameValue(['refunded'], $paymentStates->calls, 'Aggregate transitions to refunded once and never calls illegal reopen from refunded');
     assertFalseValue($context->hasState(Context::SKIP_TRIGGER_FLOW), 'Shared context is unchanged');
     assertTrueValue($states->calls[0][2] !== $context, 'Native state handler receives a clone');
     $before = count($states->calls);
@@ -503,9 +501,14 @@ function test_sw_refund_controller_rejects_amount_and_requires_native_refund_acl
 {
     list($db, $store, $native, $credentials, $http, $adapter) = sw_refunds();
     $controller = new \PaymosPayments\Api\Controller\RefundController($adapter);
-    $route = (new ReflectionClass($controller))->getAttributes(\Symfony\Component\Routing\Attribute\Route::class)[0]->getArguments();
-    assertSameValue(['api'], $route['defaults']['_routeScope'], 'Admin API authentication');
-    assertTrueValue(in_array('order_refund.editor', $route['defaults']['_acl'], true), 'Same permission as native refund API');
+    $reflection = new ReflectionClass($controller);
+    $classRoute = $reflection->getAttributes(\Symfony\Component\Routing\Attribute\Route::class)[0]->getArguments();
+    assertSameValue(['api'], $classRoute['defaults']['_routeScope'], 'Admin API authentication');
+    assertFalseValue(isset($classRoute['defaults']['_acl']), 'Class-level route does not force editor ACL onto read-only status');
+    $submitRoute = $reflection->getMethod('submit')->getAttributes(\Symfony\Component\Routing\Attribute\Route::class)[0]->getArguments();
+    assertSameValue(['order_refund.editor', 'order:read'], $submitRoute['defaults']['_acl'], 'Submit requires order_refund.editor + order:read');
+    $statusRoute = $reflection->getMethod('status')->getAttributes(\Symfony\Component\Routing\Attribute\Route::class)[0]->getArguments();
+    assertSameValue(['order_refund.viewer', 'order:read'], $statusRoute['defaults']['_acl'], 'Status requires order_refund.viewer + order:read');
     foreach ([['request_token' => 'request-over-0001', 'amount' => '20'], ['request_token' => 'request-over-0001', 'address' => 'sender-B']] as $body) {
         $response = $controller->submit($native->row['payment_key'], 'overpayment',
             new \Symfony\Component\HttpFoundation\Request(json_encode($body)), Context::createDefaultContext());

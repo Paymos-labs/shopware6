@@ -249,6 +249,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
     {
         if ($intent->mode() !== RefundStates::FULL) { return; }
         $state = $intent->cashState();
+        $rewound = $intent->toArray()['review_reason'] === 'cash_rewound';
         $nativeState = null;
         if ($state === RefundStates::COMPLETED && $intent->projectionState() === RefundStates::PROJECTION_APPLIED) {
             $nativeState = 'completed';
@@ -258,15 +259,20 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         } elseif ($intent->observation() !== null && in_array($state, [RefundStates::FAILED, RefundStates::CANCELLED], true)) {
             $nativeState = $state;
         }
-        if ($intent->toArray()['review_reason'] === 'cash_rewound') { $nativeState = 'in_progress'; }
+        if ($rewound) { $nativeState = 'in_progress'; }
         if ($nativeState !== null) {
-            $this->store->transaction(function () use ($intent, $nativeState) {
+            $this->store->transaction(function () use ($intent, $nativeState, $rewound) {
                 $reason = $this->native->validate($intent, $this->store->marker($intent->operationId()) !== null);
                 if ($reason !== null) {
                     $this->store->recordState($intent->operationId(), $intent->cashState(), RefundStates::NATIVE_REVIEW, $reason);
                     return;
                 }
                 $this->native->transition($intent, $nativeState, Context::createDefaultContext());
+                if ($rewound) {
+                    // Keep order_transaction untouched (Shopware cannot reopen from refunded)
+                    // and ensure NATIVE_REVIEW with cash_rewound stays durably recorded.
+                    $this->store->recordState($intent->operationId(), $intent->cashState(), RefundStates::NATIVE_REVIEW, 'cash_rewound');
+                }
             });
         }
     }

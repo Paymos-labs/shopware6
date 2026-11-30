@@ -1,8 +1,8 @@
 {
     "paymosPayments": {
         "reviewRequired": {
-            "heading": "This order needs review",
-            "message": "The store needs to review this order before payment can continue. Please contact the store."
+            "heading": "Este pedido requiere revisión",
+            "message": "La tienda debe revisar este pedido antes de continuar con el pago. Ponte en contacto con la tienda."
         }
     }
 }

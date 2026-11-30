@@ -12,7 +12,7 @@ Paymos 官方 Shopware 6 稳定币支付插件。安装后会新增一种支付�
 
 声明于 `PaymosPayments/composer.json`：
 
-- `shopware/core`：`~6.5.7 || ~6.6.0 || ~6.7.0` —— 支持 Shopware 6.5.7 及后续 6.5 补丁版本、整个 6.6 系列以及 6.7
+- `shopware/core`：`~6.5.8 || ~6.6.0 || ~6.7.0` —— 支持 Shopware 6.5.8 及后续 6.5 补丁版本、整个 6.6 系列以及 6.7
 - `php`：`>=8.2`
 - HTTPS 独立站店面；一键连接流程会拒绝纯 HTTP 的基础 URL
 - 一个 Paymos 账户；控制台应已处于待绑定项目页面

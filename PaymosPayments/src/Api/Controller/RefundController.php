@@ -12,14 +12,19 @@ use Symfony\Component\HttpFoundation\JsonResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\Routing\Attribute\Route;
 
-#[Route(defaults: ['_routeScope' => ['api'], '_acl' => ['order_refund.editor', 'order:read']])]
+#[Route(defaults: ['_routeScope' => ['api']])]
 final class RefundController extends AbstractController
 {
     private $adapter;
 
     public function __construct(RefundAdapter $adapter) { $this->adapter = $adapter; }
 
-    #[Route(path: '/api/_action/paymos/refund/{paymentKey}/{mode}', name: 'api.action.paymos.refund', methods: ['POST'])]
+    #[Route(
+        path: '/api/_action/paymos/refund/{paymentKey}/{mode}',
+        name: 'api.action.paymos.refund',
+        defaults: ['_acl' => ['order_refund.editor', 'order:read']],
+        methods: ['POST']
+    )]
     public function submit(string $paymentKey, string $mode, Request $request, Context $context): JsonResponse
     {
         try {
@@ -37,7 +42,12 @@ final class RefundController extends AbstractController
         }
     }
 
-    #[Route(path: '/api/_action/paymos/refund/{paymentKey}', name: 'api.action.paymos.refund.status', methods: ['GET'])]
+    #[Route(
+        path: '/api/_action/paymos/refund/{paymentKey}',
+        name: 'api.action.paymos.refund.status',
+        defaults: ['_acl' => ['order_refund.viewer', 'order:read']],
+        methods: ['GET']
+    )]
     public function status(string $paymentKey): JsonResponse
     {
         try { return new JsonResponse(['operations' => $this->adapter->operations($paymentKey),

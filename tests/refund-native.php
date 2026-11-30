@@ -5,7 +5,7 @@ declare(strict_types=1);
 // Run on the approved stand with real core/DAL, DB and configured FlowBuilder mail.
 $refundNativeContract = [
     'suite' => 'cms-shopware',
-    'packages' => ['shopware/core:6.5.7.0', 'shopware/core:6.6.9.0', 'shopware/core:6.7.0.0'],
+    'packages' => ['shopware/core:6.5.8.0', 'shopware/core:6.6.9.0', 'shopware/core:6.7.0.0'],
     'required_evidence' => ['composer show --format=json', 'plugin migration status', 'DB before/after',
         'signed HTTP request log without secrets', 'FlowBuilder mail count', 'crash/restart log'],
     'cases' => [

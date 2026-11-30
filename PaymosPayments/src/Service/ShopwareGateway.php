@@ -9,6 +9,7 @@ use Psr\Log\LoggerInterface;
 use Shopware\Core\Checkout\Order\Aggregate\OrderTransaction\OrderTransactionStateHandler;
 use Shopware\Core\Defaults;
 use Shopware\Core\Framework\Context;
+use Shopware\Core\Framework\DataAbstractionLayer\EntityRepository;
 
 /**
  * Production {@see ShopwareGatewayInterface}: drives the Shopware order
@@ -29,19 +30,103 @@ final class ShopwareGateway implements ShopwareGatewayInterface
     /** @var LoggerInterface */
     private $logger;
 
+    /** @var EntityRepository|null */
+    private $captureRepository;
+
+    /** @var RefundWriteScope|null */
+    private $refundWriteScope;
+
     public function __construct(
         OrderTransactionStateHandler $stateHandler,
         Connection $connection,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        ?EntityRepository $captureRepository = null,
+        ?RefundWriteScope $refundWriteScope = null
     ) {
         $this->stateHandler = $stateHandler;
         $this->connection = $connection;
         $this->logger = $logger;
+        $this->captureRepository = $captureRepository;
+        $this->refundWriteScope = $refundWriteScope;
     }
 
     public function markPaid($transactionId)
     {
-        $this->stateHandler->paid((string) $transactionId, Context::createDefaultContext());
+        $id = (string) $transactionId;
+        $this->stateHandler->paid($id, Context::createDefaultContext());
+        $this->ensureCompletedCapture($id);
+    }
+
+    /**
+     * Record a real completed order_transaction_capture row when payment is
+     * confirmed so both Shopware's native refund flow and the Paymos refund
+     * gateway have an authoritative capture (random UUID v4, never the legacy
+     * deterministic hash).
+     */
+    private function ensureCompletedCapture(string $transactionId): void
+    {
+        if ($this->captureRepository === null || $this->refundWriteScope === null
+            || !preg_match('/^[a-f0-9]{32}$/D', $transactionId)) {
+            return;
+        }
+
+        $existing = $this->connection->fetchOne(
+            'SELECT COUNT(*) FROM `order_transaction_capture` '
+            . 'WHERE `order_transaction_id` = UNHEX(?) AND `order_transaction_version_id` = UNHEX(?) AND `version_id` = UNHEX(?)',
+            [$transactionId, Defaults::LIVE_VERSION, Defaults::LIVE_VERSION]
+        );
+        if ((int) $existing > 0) {
+            return;
+        }
+
+        $priceJson = $this->connection->fetchOne(
+            'SELECT `amount` FROM `order_transaction` WHERE `id` = UNHEX(?) AND `version_id` = UNHEX(?) LIMIT 1',
+            [$transactionId, Defaults::LIVE_VERSION]
+        );
+        if (!is_string($priceJson) || $priceJson === '') {
+            return;
+        }
+        $price = json_decode($priceJson, true);
+        if (!is_array($price)) {
+            return;
+        }
+
+        $completedStateId = $this->connection->fetchOne(
+            'SELECT LOWER(HEX(`s`.`id`)) FROM `state_machine_state` AS `s` '
+            . 'INNER JOIN `state_machine` AS `m` ON `m`.`id` = `s`.`state_machine_id` '
+            . 'WHERE `m`.`technical_name` = ? AND `s`.`technical_name` = ? LIMIT 1',
+            ['order_transaction_capture.state', 'completed']
+        );
+        if (!is_string($completedStateId) || !preg_match('/^[a-f0-9]{32}$/D', $completedStateId)) {
+            return;
+        }
+
+        $invoiceId = $this->connection->fetchOne(
+            'SELECT `paymos_invoice_id` FROM `paymos_payment_invoice` '
+            . 'WHERE `transaction_id` = ? ORDER BY `id` DESC LIMIT 1',
+            [$transactionId]
+        );
+
+        $capture = [
+            'id' => ShopwareRefundGateway::randomCaptureId($transactionId),
+            'versionId' => Defaults::LIVE_VERSION,
+            'orderTransactionId' => $transactionId,
+            'orderTransactionVersionId' => Defaults::LIVE_VERSION,
+            'stateId' => $completedStateId,
+            'amount' => $price,
+        ];
+        if (is_string($invoiceId) && $invoiceId !== '') {
+            $capture['externalReference'] = $invoiceId;
+        }
+
+        $context = Context::createDefaultContext();
+        if (defined(Context::class . '::SKIP_TRIGGER_FLOW')) {
+            $context->addState(Context::SKIP_TRIGGER_FLOW);
+        }
+
+        $this->refundWriteScope->run($context, function (Context $owned) use ($capture): void {
+            $this->captureRepository->create([$capture], $owned);
+        });
     }
 
     public function paymentReview($transactionId, $invoiceId, $status, $reason)
@@ -135,7 +220,7 @@ final class ShopwareGateway implements ShopwareGatewayInterface
         if (isset($row['amount']) && is_string($row['amount'])) {
             $decoded = json_decode($row['amount'], true);
             if (is_array($decoded) && isset($decoded['totalPrice'])) {
-                $total = (string) $decoded['totalPrice'];
+                $total = CheckoutProcessor::formatDecimal($decoded['totalPrice']);
             }
         }
 
@@ -260,9 +345,13 @@ final class ShopwareGateway implements ShopwareGatewayInterface
             return '';
         }
 
-        // Most recent Paymos order transaction for this customer that has not
-        // reached a terminal state. Order versioning: join on both id and
-        // version_id so the live (not a draft) order row is matched.
+        // Most recent Paymos order transaction for this customer that still has
+        // an unconsumed snapshotted return_url within a bounded 2-hour window,
+        // regardless of whether the webhook already moved the transaction to
+        // paid/failed/cancelled so Shopware's finalize() -> /checkout/finish
+        // still runs. Ordered by invoice updated_at then transaction created_at
+        // so an afterOrderEnabled retry on an older order wins.
+        $cutoff = gmdate('Y-m-d H:i:s', time() - 7200);
         $id = $this->connection->fetchOne(
             'SELECT LOWER(HEX(`txn`.`id`)) '
             . 'FROM `order_transaction` AS `txn` '
@@ -271,16 +360,18 @@ final class ShopwareGateway implements ShopwareGatewayInterface
             . 'INNER JOIN `order_customer` AS `oc` '
             . '  ON `oc`.`order_id` = `o`.`id` AND `oc`.`order_version_id` = `o`.`version_id` '
             . 'INNER JOIN `payment_method` AS `pm` ON `pm`.`id` = `txn`.`payment_method_id` '
-            . 'INNER JOIN `state_machine_state` AS `state` ON `state`.`id` = `txn`.`state_id` '
+            . 'INNER JOIN `paymos_payment_invoice` AS `i` ON `i`.`transaction_id` = LOWER(HEX(`txn`.`id`)) '
             . 'WHERE `oc`.`customer_id` = UNHEX(:customerId) '
             . '  AND `txn`.`version_id` = UNHEX(:liveVersion) '
             . '  AND `pm`.`technical_name` = :technicalName '
-            . "  AND LOWER(`state`.`technical_name`) NOT IN ('paid', 'refunded', 'refunded_partially', 'cancelled', 'failed') "
-            . 'ORDER BY `o`.`created_at` DESC LIMIT 1',
+            . "  AND `i`.`return_url` IS NOT NULL AND `i`.`return_url` <> '' "
+            . '  AND COALESCE(`i`.`updated_at`, `i`.`created_at`) >= :cutoff '
+            . 'ORDER BY `i`.`updated_at` DESC, `txn`.`created_at` DESC LIMIT 1',
             array(
                 'customerId' => $customerId,
                 'liveVersion' => Defaults::LIVE_VERSION,
                 'technicalName' => (string) $technicalName,
+                'cutoff' => $cutoff,
             )
         );
 
