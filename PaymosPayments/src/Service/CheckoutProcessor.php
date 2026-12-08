@@ -7,6 +7,7 @@ namespace PaymosPayments\Service;
 use Paymos\Client;
 use Paymos\Exception\ApiException;
 use Paymos\Exception\NotFoundException;
+use Paymos\Exception\ValidationException;
 use Paymos\Plugin\AmountGuard;
 use Paymos\Plugin\InvoicePresentation;
 use Paymos\Plugin\InvoiceRenewal;
@@ -93,7 +94,11 @@ final class CheckoutProcessor
         }
 
         $existing = $this->store->findByTransactionId($transactionId);
-        if (is_array($existing) && $this->snapshotMatches($existing, $amount, $currency, $config)
+        if (is_array($existing) && self::isPendingIntent($existing)) {
+            $existing = $this->recoverPendingIntent($order, $existing, $config, $transactionId);
+        }
+        if (is_array($existing) && (string) ($existing['status'] ?? '') !== 'create_failed'
+            && $this->snapshotMatches($existing, $amount, $currency, $config)
             && $this->keepsExistingInvoice($existing, $config)) {
             // Reuse the existing invoice, but refresh the Shopware return URL:
             // an afterOrderEnabled retry calls pay() again with a FRESH
@@ -115,7 +120,7 @@ final class CheckoutProcessor
             );
         }
 
-        if (is_array($existing)) {
+        if (is_array($existing) && (string) ($existing['status'] ?? '') !== 'create_failed') {
             $this->closeBeforeReplacing($existing, $config);
         }
 
@@ -127,8 +132,13 @@ final class CheckoutProcessor
         // payable) and stays bound to its own transaction (A47-H01).
         $latest = $this->store->findLatestByOrderNumber($orderNumber);
         if (is_array($latest) && (string) $latest['transaction_id'] !== $transactionId) {
-            $this->store->synchronized((string) $latest['transaction_id'], function () use ($latest, $config) {
-                $this->closeBeforeReplacing($latest, $config);
+            $this->store->synchronized((string) $latest['transaction_id'], function () use ($order, $latest, $config) {
+                $rowToClose = self::isPendingIntent($latest)
+                    ? $this->recoverPendingIntent($order, $latest, $config, (string) $latest['transaction_id'])
+                    : $latest;
+                if ((string) ($rowToClose['status'] ?? '') !== 'create_failed') {
+                    $this->closeBeforeReplacing($rowToClose, $config);
+                }
             });
         }
 
@@ -143,9 +153,32 @@ final class CheckoutProcessor
 
         $payload = $this->createPayload($order, $config, $amount, $currency, $externalOrderId);
 
+        $pendingRow = array(
+            'transaction_id' => $transactionId,
+            'paymos_invoice_id' => 'pending:' . $externalOrderId,
+            'external_order_id' => $externalOrderId,
+            'environment' => $config->environment(),
+            'project_id' => $config->projectId(),
+            'amount' => $amount,
+            'currency' => $currency,
+            'payment_url' => '',
+            'return_url' => $this->field($order, 'return_url'),
+            'status' => 'creating',
+            'renew_count' => $renewCount,
+        );
+        // Persist the pending create intent BEFORE HTTP POST so a lost response
+        // or process crash replays this exact tuple instead of minting a new key.
+        $this->store->assertLocked($transactionId);
+        $this->store->save($pendingRow);
+
         try {
             $response = $this->client($config)->invoices()->create($payload);
         } catch (ApiException $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $pendingRow['status'] = 'create_failed';
+                $this->store->assertLocked($transactionId);
+                $this->store->save($pendingRow);
+            }
             // Surface the server's own message (detail/field), never a generic
             // "payment failed", so the merchant can act on a real validation
             // error (e.g. wrong currency, project mismatch).
@@ -157,8 +190,83 @@ final class CheckoutProcessor
                 $message .= ' (field: ' . $field . ')';
             }
             throw new \RuntimeException($message, 0, $e);
+        } catch (\Throwable $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $pendingRow['status'] = 'create_failed';
+                $this->store->assertLocked($transactionId);
+                $this->store->save($pendingRow);
+            }
+            throw $e;
         }
 
+        $saved = $this->bindCreatedInvoice($pendingRow, $response, $transactionId);
+
+        return array(
+            'invoice_id' => (string) $saved['paymos_invoice_id'],
+            'payment_url' => (string) $saved['payment_url'],
+            'reused' => '0',
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     */
+    private static function isPendingIntent(array $row): bool
+    {
+        return (string) ($row['status'] ?? '') === 'creating'
+            || strpos((string) ($row['paymos_invoice_id'] ?? ''), 'pending:') === 0;
+    }
+
+    private static function isDefinitiveCreateRejection(\Throwable $e): bool
+    {
+        return $e instanceof ValidationException
+            || ($e instanceof ApiException && $e->statusCode() === 422);
+    }
+
+    /**
+     * @param array<string, mixed> $order
+     * @param array<string, mixed> $intent
+     * @return array<string, mixed>
+     */
+    private function recoverPendingIntent(array $order, array $intent, Config $currentConfig, string $lockTransactionId): array
+    {
+        $payload = array(
+            'project_id' => (string) $intent['project_id'],
+            'amount' => (string) $intent['amount'],
+            'currency' => (string) $intent['currency'],
+            'external_order_id' => (string) $intent['external_order_id'],
+        );
+        $clientId = $this->field($order, 'customer_id');
+        if ($clientId !== '' && $clientId !== '0') {
+            $payload['client_id'] = $clientId;
+        }
+        $products = $this->normalizeProducts($order);
+        if ($products !== null) {
+            $payload['products'] = $products;
+        }
+
+        try {
+            $response = $this->client($currentConfig, (string) $intent['environment'])->invoices()->create($payload);
+        } catch (\Throwable $e) {
+            if (self::isDefinitiveCreateRejection($e)) {
+                $intent['status'] = 'create_failed';
+                $this->store->assertLocked($lockTransactionId);
+                $this->store->save($intent);
+                return $intent;
+            }
+            throw $e;
+        }
+
+        return $this->bindCreatedInvoice($intent, $response, $lockTransactionId);
+    }
+
+    /**
+     * @param array<string, mixed> $intent
+     * @param array<string, mixed> $response
+     * @return array<string, mixed>
+     */
+    private function bindCreatedInvoice(array $intent, array $response, string $lockTransactionId): array
+    {
         $paymosInvoiceId = $this->responseField($response, array('invoice_id'));
         if ($paymosInvoiceId === '') {
             $paymosInvoiceId = $this->responseField($response, array('id'));
@@ -176,34 +284,18 @@ final class CheckoutProcessor
             throw new \RuntimeException('Paymos invoice create response is missing invoice id or payment URL.');
         }
 
-        $this->store->assertLocked($transactionId);
-        $this->store->save(array(
-            'transaction_id' => $transactionId,
-            'paymos_invoice_id' => $paymosInvoiceId,
-            'external_order_id' => $externalOrderId,
-            'environment' => $config->environment(),
-            'project_id' => $config->projectId(),
-            'amount' => $amount,
-            'currency' => $currency,
-            'payment_url' => $paymentUrl,
-            // Snapshot the Shopware async return URL (carries the
-            // _sw_payment_token) so the storefront return bridge can hand the
-            // buyer back to Shopware's finalize flow. NEVER sent to Paymos.
-            'return_url' => $this->field($order, 'return_url'),
-            // An idempotent retry after a lost create response can return an
-            // invoice that is already terminal on the server (A47-01). That is an
-            // observation, not an applied native payment: a final status here
-            // would make the webhook drop the event as stale and the reconciler
-            // skip the row, so the payment would never reach the transaction.
-            'status' => $this->snapshotStatus($this->responseField($response, array('status'))),
-            'renew_count' => $renewCount,
-        ));
+        $saved = $intent;
+        $saved['paymos_invoice_id'] = $paymosInvoiceId;
+        $saved['payment_url'] = $paymentUrl;
+        // An idempotent retry after a lost create response can return an
+        // invoice that is already terminal on the server (A47-01). That is an
+        // observation, not an applied native payment.
+        $saved['status'] = $this->snapshotStatus($this->responseField($response, array('status')));
 
-        return array(
-            'invoice_id' => $paymosInvoiceId,
-            'payment_url' => $paymentUrl,
-            'reused' => '0',
-        );
+        $this->store->assertLocked($lockTransactionId);
+        $this->store->save($saved);
+
+        return $saved;
     }
 
     /**

@@ -14,8 +14,8 @@ use Doctrine\DBAL\Connection;
  */
 final class PaymosInvoiceStore implements InvoiceStoreInterface
 {
-    /** Paymos statuses that are terminal (skip during reconcile). */
-    private const TERMINAL_STATUSES = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled');
+    /** Paymos statuses that are terminal or pre-POST non-reconcilable (skip during reconcile). */
+    private const TERMINAL_STATUSES = array('paid', 'paid_over', 'underpaid', 'expired', 'cancelled', 'creating', 'create_failed');
 
     /** @var Connection */
     private $connection;

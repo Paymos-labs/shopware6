@@ -114,7 +114,11 @@ final class InMemoryInvoiceStore implements InvoiceStoreInterface
     {
         $matches = array();
         foreach ($this->rows as $row) {
-            $action = StatusMapper::invoiceAction('', isset($row['status']) ? (string) $row['status'] : '');
+            $status = isset($row['status']) ? (string) $row['status'] : '';
+            if ($status === 'creating' || $status === 'create_failed') {
+                continue;
+            }
+            $action = StatusMapper::invoiceAction('', $status);
             $terminal = in_array($action, array(
                 StatusMapper::ACTION_PAYMENT_COMPLETE,
                 StatusMapper::ACTION_FAIL_ORDER,

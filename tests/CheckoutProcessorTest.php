@@ -1004,3 +1004,66 @@ function test_sw_option_suffixes_respect_200_scalar_title_budget()
     assertSameValue($base195, $invoices->payloads[0]['products'][0]['title'], 'First item keeps base title.');
     assertSameValue($exactBase . ' · Blue', $invoices->payloads[0]['products'][1]['title'], 'Second item keeps 200-scalar variant title.');
 }
+
+function test_sw_checkout_persists_pending_intent_before_post_and_recovers_after_timeout_bug1198()
+{
+    sw_write_generated_config();
+    $store = new InMemoryInvoiceStore();
+    $attempts = 0;
+    $cancelled = array();
+    $payloads = array();
+    $processor = new CheckoutProcessor($store, static function () use (&$attempts, &$cancelled, &$payloads, $store) {
+        return new class($attempts, $cancelled, $payloads, $store) {
+            private $attempts;
+            private $cancelled;
+            private $payloads;
+            private $store;
+            public function __construct(&$attempts, &$cancelled, &$payloads, $store)
+            {
+                $this->attempts = &$attempts;
+                $this->cancelled = &$cancelled;
+                $this->payloads = &$payloads;
+                $this->store = $store;
+            }
+            public function invoices() { return $this; }
+            public function create(array $payload)
+            {
+                $this->attempts++;
+                $this->payloads[] = $payload;
+                if ($this->attempts === 1) {
+                    $pending = $this->store->findByExternalOrderId($payload['external_order_id']);
+                    assertTrueValue(is_array($pending) && $pending['status'] === 'creating', 'Pending intent must be saved before HTTP POST.');
+                    throw new \RuntimeException('simulated network timeout');
+                }
+                if ($this->attempts === 2) {
+                    return array('invoice_id' => 'inv_sw_recovered', 'payment_url' => 'https://paymos.test/pay/inv_sw_recovered', 'status' => 'awaiting_client');
+                }
+                return array('invoice_id' => 'inv_sw_renewed', 'payment_url' => 'https://paymos.test/pay/inv_sw_renewed', 'status' => 'awaiting_client');
+            }
+            public function cancel($invoiceId, $reason)
+            {
+                $this->cancelled[] = $invoiceId;
+                return array('invoice_id' => $invoiceId, 'status' => 'cancelled');
+            }
+            public function get($invoiceId)
+            {
+                return array('invoice_id' => $invoiceId, 'status' => 'awaiting_client');
+            }
+        };
+    });
+
+    $threw = false;
+    try {
+        $processor->start(sw_order(array('amount' => '100.00')), sw_settings());
+    } catch (\RuntimeException $e) {
+        $threw = true;
+    }
+    assertTrueValue($threw, 'First create attempt fails with lost HTTP response.');
+
+    $result = $processor->start(sw_order(array('amount' => '140.00')), sw_settings());
+    assertSameValue('inv_sw_renewed', $result['invoice_id'], 'Recovered Shopware invoice is closed before creating renewed invoice.');
+    assertSameValue('10001_0', $payloads[1]['external_order_id'], 'Replay uses exact original external_order_id.');
+    assertSameValue('100', $payloads[1]['amount'], 'Replay uses exact original amount.');
+    assertSameValue(array('inv_sw_recovered'), $cancelled, 'Recovered invoice is cancelled prior to replacement.');
+    assertSameValue('10001_1', $payloads[2]['external_order_id'], 'Renewed invoice uses bumped key.');
+}
