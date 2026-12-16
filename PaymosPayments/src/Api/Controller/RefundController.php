@@ -38,7 +38,10 @@ final class RefundController extends AbstractController
                 : $this->adapter->overpayment($paymentKey, $body['request_token']);
             return new JsonResponse($result, 202);
         } catch (\Throwable $error) {
-            return new JsonResponse(['error' => $error->getMessage(), 'message' => 'Could not process the Paymos refund request.'], 409);
+            return new JsonResponse([
+                'error' => self::safeErrorCode($error, 'refund_request_failed'),
+                'message' => 'Could not process the Paymos refund request.',
+            ], 409);
         }
     }
 
@@ -50,8 +53,29 @@ final class RefundController extends AbstractController
     )]
     public function status(string $paymentKey): JsonResponse
     {
-        try { return new JsonResponse(['operations' => $this->adapter->operations($paymentKey),
-            'observations' => $this->adapter->observations($paymentKey), 'summary' => $this->adapter->summary($paymentKey)]); }
-        catch (\Throwable $error) { return new JsonResponse(['error' => $error->getMessage(), 'message' => 'Could not load Paymos refund status.'], 409); }
+        try {
+            return new JsonResponse([
+                'operations' => $this->adapter->operations($paymentKey),
+                'observations' => $this->adapter->observations($paymentKey),
+                'summary' => $this->adapter->summary($paymentKey),
+            ]);
+        } catch (\Throwable $error) {
+            return new JsonResponse([
+                'error' => self::safeErrorCode($error, 'refund_status_unavailable'),
+                'message' => 'Could not load Paymos refund status.',
+            ], 409);
+        }
+    }
+
+    private static function safeErrorCode(\Throwable $error, string $fallback): string
+    {
+        if ($error instanceof \InvalidArgumentException || $error instanceof \RuntimeException) {
+            $code = trim($error->getMessage());
+            if (preg_match('/\A[a-z][a-z0-9_]{1,63}\z/', $code) === 1) {
+                return $code;
+            }
+        }
+
+        return $fallback;
     }
 }

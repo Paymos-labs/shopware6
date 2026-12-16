@@ -37,7 +37,7 @@ final class ConnectController extends AbstractController
                 'interval' => $state['interval'],
             ]);
         } catch (\Throwable $exception) {
-            return new JsonResponse(['error' => $exception->getMessage()], 400);
+            return new JsonResponse(['error' => self::safeConnectError($exception)], 400);
         }
     }
 
@@ -65,7 +65,7 @@ final class ConnectController extends AbstractController
             $this->credentialStore->clearState();
             throw new \RuntimeException('Paymos connection was denied or expired.');
         } catch (\Throwable $exception) {
-            return new JsonResponse(['error' => $exception->getMessage()], 400);
+            return new JsonResponse(['error' => self::safeConnectError($exception)], 400);
         }
     }
 
@@ -76,5 +76,39 @@ final class ConnectController extends AbstractController
             throw new \RuntimeException('Shopware base URL must use HTTPS.');
         }
         return $url;
+    }
+
+    private static function safeConnectError(\Throwable $exception): string
+    {
+        if (!$exception instanceof \RuntimeException && !$exception instanceof \InvalidArgumentException) {
+            return 'Paymos connection failed.';
+        }
+
+        $message = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $exception->getMessage()));
+        $allowedExact = [
+            'Shopware base URL must use HTTPS.',
+            'No active Paymos connection request.',
+            'Paymos connection response does not match this Shopware store.',
+            'Paymos connection was denied or expired.',
+            'Paymos CMS and HTTPS store URL are required.',
+            'Paymos device code is required.',
+            'Paymos connection could not be started.',
+            'Paymos returned an invalid device authorization response.',
+            'Paymos returned an untrusted verification URL.',
+            'Paymos returned no CMS configuration.',
+            'Paymos returned an invalid CMS configuration.',
+            'Paymos connection failed.',
+        ];
+        if (in_array($message, $allowedExact, true)) {
+            return $message;
+        }
+        if (str_starts_with($message, 'Paymos connection failed: ')) {
+            $detail = trim(substr($message, strlen('Paymos connection failed: ')));
+            if ($detail !== '' && strlen($detail) <= 240) {
+                return 'Paymos connection failed: ' . $detail;
+            }
+        }
+
+        return 'Paymos connection failed.';
     }
 }
