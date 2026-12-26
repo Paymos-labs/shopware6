@@ -1,7 +1,7 @@
 {
   "name": "paymos/shopware6-payments",
   "description": "Paymos hosted-checkout crypto payment plugin for Shopware 6 (6.5, 6.6 and 6.7). Accept USDT and USDC at checkout.",
-  "version": "1.9.15",
+  "version": "1.9.16",
   "type": "shopware-platform-plugin",
   "license": "MIT",
   "authors": [
@@ -26,12 +26,18 @@
     "label": {
       "en-GB": "Paymos Crypto Payments",
       "de-DE": "Paymos Krypto-Zahlungen",
-      "ru-RU": "Paymos: приём криптовалюты"
+      "ru-RU": "Paymos: приём криптовалюты",
+      "es-ES": "Paymos Pagos Cripto",
+      "tr-TR": "Paymos Kripto Ödemeleri",
+      "zh-CN": "Paymos 加密货币支付"
     },
     "description": {
       "en-GB": "Accept USDT and USDC stablecoin payments on Shopware 6 with hosted checkout, signed webhooks, automatic reconciliation, and native full or overpayment refunds.",
       "de-DE": "Akzeptieren Sie USDT- und USDC-Stablecoin-Zahlungen in Shopware 6 mit Hosted Checkout, signierten Webhooks, automatischem Abgleich und nativen Rückerstattungen.",
-      "ru-RU": "Приём стейблкоинов USDT и USDC в Shopware 6: защищённая страница оплаты, подписанные вебхуки, автоматическая сверка и возвраты через Merchant API Paymos."
+      "ru-RU": "Приём стейблкоинов USDT и USDC в Shopware 6: защищённая страница оплаты, подписанные вебхуки, автоматическая сверка и возвраты через Merchant API Paymos.",
+      "es-ES": "Acepta pagos en stablecoins USDT y USDC en Shopware 6 con pasarela alojada, webhooks firmados, conciliación automática y reembolsos nativos.",
+      "tr-TR": "Shopware 6 üzerinde barındırılan ödeme sayfası, imzalı webhook'lar, otomatik mutabakat ve yerleşik iade desteğiyle USDT ve USDC kabul edin.",
+      "zh-CN": "在 Shopware 6 中通过托管收银台、签名 Webhook、自动对账与原生退款能力接收 USDT 和 USDC 稳定币付款。"
     },
     "manufacturerLink": {
       "en-GB": "https://paymos.io",
