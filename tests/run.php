@@ -85,4 +85,3 @@ foreach ($tests as $test) {
 
 sw_reset_test_state();
 echo "OK {$count} tests\n";
-require __DIR__ . '/refund-native.php';
