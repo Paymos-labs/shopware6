@@ -6,6 +6,7 @@ namespace PaymosPayments\Service;
 
 use Paymos\Plugin\AesGcmEnvelope;
 use Paymos\Plugin\CredentialSet;
+use Paymos\Plugin\EnvironmentGuard;
 use Shopware\Core\System\SystemConfig\SystemConfigService;
 
 final class CredentialStore
@@ -18,6 +19,21 @@ final class CredentialStore
     {
         $this->systemConfig = $systemConfig;
         $this->kernelSecret = $kernelSecret;
+    }
+
+    /**
+     * Resolve the active Paymos mode ('sandbox' or 'live') for the given sales
+     * channel (or global config when null/empty), defaulting to 'sandbox'.
+     */
+    public function mode(?string $salesChannelId = null): string
+    {
+        $channelId = ($salesChannelId !== null && trim($salesChannelId) !== '') ? trim($salesChannelId) : null;
+        $raw = method_exists($this->systemConfig, 'getString')
+            ? $this->systemConfig->getString(self::PREFIX . 'mode', $channelId)
+            : $this->systemConfig->get(self::PREFIX . 'mode', $channelId);
+        $normalized = EnvironmentGuard::normalize($raw);
+
+        return $normalized !== '' ? $normalized : EnvironmentGuard::SANDBOX;
     }
 
     public function settings(array $settings): array

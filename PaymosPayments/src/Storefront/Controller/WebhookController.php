@@ -63,16 +63,22 @@ final class WebhookController extends StorefrontController
     }
 
     /**
-     * Admin slice of the config (mode + debug). The webhook is not bound to a
-     * single sales channel, so global config is read (null sales-channel id).
+     * Admin slice of the config (global mode + debug) plus a per-sales-channel
+     * mode resolver so WebhookProcessor enforces the active mode configured for
+     * the matched order's sales channel.
      *
      * @return array<string, mixed>
      */
     private function settings(): array
     {
-        return $this->credentialStore->settings(array(
-            'mode' => (string) $this->systemConfig->getString(self::CONFIG_DOMAIN . 'mode'),
+        $credentialStore = $this->credentialStore;
+
+        return $credentialStore->settings(array(
+            'mode' => $credentialStore->mode(null),
             'debug_logging' => $this->systemConfig->getBool(self::CONFIG_DOMAIN . 'debugLogging') ? '1' : '0',
+            'mode_resolver' => static function (?string $salesChannelId) use ($credentialStore): string {
+                return $credentialStore->mode($salesChannelId);
+            },
         ));
     }
 }

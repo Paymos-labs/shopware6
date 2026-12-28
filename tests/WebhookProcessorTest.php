@@ -296,3 +296,262 @@ function test_sw_webhook_answers_409_while_the_event_is_still_being_processed()
     assertTrueValue(isset($connection->rows['evt_inflight']), 'the retry must not release the lock the first delivery still holds.');
     assertSameValue('in_progress', $gateway->states['txn_1'], 'nothing may be applied while the event is in flight.');
 }
+
+function sw_dual_env_config()
+{
+    sw_write_generated_config(array(
+        'environments' => array(
+            'live' => array(
+                'base_url' => 'https://api.paymos.test',
+                'api_key' => 'pk_live_123',
+                'api_secret' => 'sk_live_123',
+                'project_id' => 'prj_live_123',
+                'webhook_secret' => 'whsec_live',
+            ),
+        ),
+    ));
+}
+
+function test_sw_webhook_blocks_sandbox_paid_when_mode_is_live_non_5xx()
+{
+    sw_dual_env_config();
+
+    $gateway = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+    $store = sw_seeded_store(array('environment' => 'sandbox'));
+    $events = new InMemoryEventStore();
+
+    $processor = new WebhookProcessor($gateway, $store, $events, static function () {
+        throw new RuntimeException('reverse-verify client must not be invoked to settle sandbox invoice while live.');
+    });
+
+    $body = json_encode(sw_invoice_event('evt_sw_sbx_live', 'invoice.paid', 'paid'));
+    $sig = sw_signed_header('whsec_sandbox', $body, 1709000000);
+    $liveSettings = sw_settings(array('mode' => 'live'));
+
+    $first = $processor->handle($body, $sig, $liveSettings, 1709000000);
+    assertSameValue(200, $first->statusCode(), 'environment_mismatch must return clean non-5xx HTTP 200.');
+    assertSameValue('in_progress', $gateway->states['txn_1'], 'sandbox invoice must never mark a live-mode transaction paid.');
+    assertSameValue(0, count($gateway->transitions), 'no payment transition may execute on mismatch.');
+    assertTrueValue(isset($gateway->reviews['txn_1']), 'mismatch records merchant-visible payment review.');
+    assertContainsValue('sandbox', $gateway->reviews['txn_1']['reason'], 'review reason names sandbox attempt.');
+    assertContainsValue('live', $gateway->reviews['txn_1']['reason'], 'review reason names live active mode.');
+    assertSameValue('awaiting_client', $store->findByExternalOrderId('10001_0')['status'], 'snapshot status must not become paid.');
+
+    // Dedup must be committed so redelivery does not trigger a retry storm.
+    $second = $processor->handle($body, $sig, $liveSettings, 1709000000);
+    assertSameValue(200, $second->statusCode(), 'redelivery returns 200.');
+    assertTrueValue($second->isDuplicate(), 'dedup was committed on environment_mismatch.');
+}
+
+function test_sw_webhook_holds_live_paid_when_mode_is_sandbox()
+{
+    sw_dual_env_config();
+
+    $gateway = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+    $store = sw_seeded_store(array(
+        'environment' => 'live',
+        'project_id' => 'prj_live_123',
+        'paymos_invoice_id' => 'inv_live_1',
+    ));
+
+    $processor = new WebhookProcessor($gateway, $store, new InMemoryEventStore());
+    $body = json_encode(sw_invoice_event('evt_sw_live_sbx', 'invoice.paid', 'paid', array(
+        'data' => array(
+            'invoice_id' => 'inv_live_1',
+            'project_id' => 'prj_live_123',
+            'is_test' => false,
+        ),
+    )));
+    $result = $processor->handle($body, sw_signed_header('whsec_live', $body, 1709000000), sw_settings(array('mode' => 'sandbox')), 1709000000);
+
+    assertSameValue(200, $result->statusCode(), 'live-in-sandbox returns non-5xx HTTP 200.');
+    assertSameValue('in_progress', $gateway->states['txn_1'], 'live payment must not auto-complete in sandbox mode.');
+    assertSameValue(0, count($gateway->transitions), 'no transition happens on live-in-sandbox hold.');
+    assertTrueValue(isset($gateway->reviews['txn_1']), 'payment review is recorded for live-in-sandbox.');
+    assertContainsValue('live', $gateway->reviews['txn_1']['reason'], 'review names live attempt.');
+    assertContainsValue('sandbox', $gateway->reviews['txn_1']['reason'], 'review names sandbox active mode.');
+}
+
+function test_sw_webhook_resolves_mode_per_sales_channel()
+{
+    sw_dual_env_config();
+
+    $gateway = new FakeShopwareGateway(array('txn_live_sc' => 'in_progress', 'txn_sbx_sc' => 'in_progress'));
+    $gateway->orderContexts['txn_live_sc'] = array('amount' => '100.00', 'currency' => 'USD', 'sales_channel_id' => 'sc_live');
+    $gateway->orderContexts['txn_sbx_sc'] = array('amount' => '100.00', 'currency' => 'USD', 'sales_channel_id' => 'sc_sandbox');
+
+    $store = new InMemoryInvoiceStore();
+    $store->save(array(
+        'transaction_id' => 'txn_live_sc',
+        'paymos_invoice_id' => 'inv_sc_1',
+        'external_order_id' => '20001_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://pay.paymos.test/inv_sc_1',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+    $store->save(array(
+        'transaction_id' => 'txn_sbx_sc',
+        'paymos_invoice_id' => 'inv_sc_2',
+        'external_order_id' => '20002_0',
+        'environment' => 'sandbox',
+        'project_id' => 'prj_123',
+        'amount' => '100.00',
+        'currency' => 'USD',
+        'payment_url' => 'https://pay.paymos.test/inv_sc_2',
+        'status' => 'awaiting_client',
+        'renew_count' => 0,
+    ));
+
+    $resolvedChannels = array();
+    $settings = sw_settings(array(
+        'mode' => 'sandbox',
+        'mode_resolver' => static function (?string $salesChannelId) use (&$resolvedChannels): string {
+            $resolvedChannels[] = $salesChannelId;
+
+            return $salesChannelId === 'sc_live' ? 'live' : 'sandbox';
+        },
+    ));
+
+    $processor = new WebhookProcessor($gateway, $store, new InMemoryEventStore(), static function () {
+        return sw_reverse_client(array(
+            'invoice_id' => 'inv_sc_2',
+            'project_id' => 'prj_123',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('external_id' => '20002_0', 'amount' => '100', 'currency' => 'USD'),
+        ));
+    });
+
+    // Global mode is sandbox, but txn_live_sc belongs to sales channel sc_live (mode=live) -> MUST block!
+    $body1 = json_encode(sw_invoice_event('evt_sc_1', 'invoice.paid', 'paid', array(
+        'data' => array('invoice_id' => 'inv_sc_1', 'order' => array('external_id' => '20001_0')),
+    )));
+    $res1 = $processor->handle($body1, sw_signed_header('whsec_sandbox', $body1, 1709000000), $settings, 1709000000);
+    assertSameValue(200, $res1->statusCode(), 'live sales channel blocks sandbox payment with HTTP 200.');
+    assertSameValue('in_progress', $gateway->states['txn_live_sc'], 'live sales channel order must not settle from sandbox.');
+    assertSameValue(array('sc_live'), $resolvedChannels, 'mode_resolver was called with order sales_channel_id.');
+
+    // Sales channel sc_sandbox (mode=sandbox) still settles normally.
+    $body2 = json_encode(sw_invoice_event('evt_sc_2', 'invoice.paid', 'paid', array(
+        'data' => array('invoice_id' => 'inv_sc_2', 'order' => array('external_id' => '20002_0')),
+    )));
+    $res2 = $processor->handle($body2, sw_signed_header('whsec_sandbox', $body2, 1709000000), $settings, 1709000000);
+    assertSameValue(200, $res2->statusCode(), 'sandbox sales channel settles matching sandbox payment.');
+    assertSameValue('paid', $gateway->states['txn_sbx_sc'], 'sandbox sales channel order moves to paid.');
+}
+
+function test_sw_webhook_rejects_null_missing_or_non_boolean_is_test()
+{
+    sw_write_generated_config();
+
+    $cases = array(
+        'null' => sw_invoice_event('evt_null_is_test', 'invoice.paid', 'paid', array('data' => array('is_test' => null))),
+        'string_true' => sw_invoice_event('evt_str_is_test', 'invoice.paid', 'paid', array('data' => array('is_test' => 'true'))),
+        'int_one' => sw_invoice_event('evt_int_is_test', 'invoice.paid', 'paid', array('data' => array('is_test' => 1))),
+    );
+    $missing = sw_invoice_event('evt_missing_is_test', 'invoice.paid', 'paid');
+    unset($missing['data']['is_test']);
+    $cases['missing'] = $missing;
+
+    foreach ($cases as $name => $payload) {
+        $gateway = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+        $processor = new WebhookProcessor($gateway, sw_seeded_store(), new InMemoryEventStore());
+        $body = json_encode($payload);
+        $res = $processor->handle($body, sw_signed_header('whsec_sandbox', $body, 1709000000), sw_settings(), 1709000000);
+
+        assertSameValue(400, $res->statusCode(), 'is_test ' . $name . ' must fail closed with HTTP 400.');
+        assertSameValue('in_progress', $gateway->states['txn_1'], 'is_test ' . $name . ' must not mutate transaction.');
+    }
+}
+
+function test_sw_webhook_rejects_empty_binding_fields_fail_closed()
+{
+    sw_write_generated_config();
+
+    foreach (array('project_id', 'invoice_id') as $emptyField) {
+        $gateway = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+        $processor = new WebhookProcessor($gateway, sw_seeded_store(), new InMemoryEventStore());
+        $body = json_encode(sw_invoice_event('evt_empty_' . $emptyField, 'invoice.confirming', 'confirming', array(
+            'data' => array($emptyField => ''),
+        )));
+        $res = $processor->handle($body, sw_signed_header('whsec_sandbox', $body, 1709000000), sw_settings(), 1709000000);
+        assertSameValue(400, $res->statusCode(), 'Empty ' . $emptyField . ' in event must be rejected fail-closed.');
+        assertSameValue(0, count($gateway->transitions), 'Empty ' . $emptyField . ' must not transition transaction.');
+    }
+
+    // Stored snapshot with empty paymos_invoice_id must also fail closed.
+    $gatewayRow = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+    $processorRow = new WebhookProcessor($gatewayRow, sw_seeded_store(array('paymos_invoice_id' => '')), new InMemoryEventStore());
+    $bodyRow = json_encode(sw_invoice_event('evt_empty_row_inv', 'invoice.confirming', 'confirming'));
+    $resRow = $processorRow->handle($bodyRow, sw_signed_header('whsec_sandbox', $bodyRow, 1709000000), sw_settings(), 1709000000);
+    assertSameValue(400, $resRow->statusCode(), 'Snapshot with empty paymos_invoice_id must fail closed.');
+}
+
+function test_sw_webhook_reverse_verify_checks_environment_and_invoice_id()
+{
+    sw_write_generated_config();
+
+    // API returns is_test=false while webhook is sandbox -> reverse verification must reject (environment passed to verifier).
+    $gatewayEnv = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+    $procEnv = new WebhookProcessor($gatewayEnv, sw_seeded_store(), new InMemoryEventStore(), static function () {
+        return sw_reverse_client(array(
+            'invoice_id' => 'inv_123',
+            'project_id' => 'prj_123',
+            'status' => 'paid',
+            'is_test' => false,
+            'order' => array('external_id' => '10001_0', 'amount' => '100', 'currency' => 'USD'),
+        ));
+    });
+    $bodyEnv = json_encode(sw_invoice_event('evt_rv_env', 'invoice.paid', 'paid'));
+    $resEnv = $procEnv->handle($bodyEnv, sw_signed_header('whsec_sandbox', $bodyEnv, 1709000000), sw_settings(), 1709000000);
+    assertSameValue(400, $resEnv->statusCode(), 'Reverse verify must reject API is_test mismatch.');
+    assertSameValue('in_progress', $gatewayEnv->states['txn_1'], 'Reverse verify mismatch must not mark paid.');
+
+    // API returns a different invoice_id -> reverse verification must reject (invoice_id passed to verifier).
+    $gatewayInv = new FakeShopwareGateway(array('txn_1' => 'in_progress'));
+    $procInv = new WebhookProcessor($gatewayInv, sw_seeded_store(), new InMemoryEventStore(), static function () {
+        return sw_reverse_client(array(
+            'invoice_id' => 'inv_OTHER',
+            'project_id' => 'prj_123',
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => array('external_id' => '10001_0', 'amount' => '100', 'currency' => 'USD'),
+        ));
+    });
+    $bodyInv = json_encode(sw_invoice_event('evt_rv_inv', 'invoice.paid', 'paid'));
+    $resInv = $procInv->handle($bodyInv, sw_signed_header('whsec_sandbox', $bodyInv, 1709000000), sw_settings(), 1709000000);
+    assertSameValue(400, $resInv->statusCode(), 'Reverse verify must reject mismatched invoice_id.');
+    assertSameValue('in_progress', $gatewayInv->states['txn_1'], 'Mismatched invoice_id must not mark paid.');
+}
+
+function test_sw_webhook_refused_terminal_reopen_returns_non_5xx_and_commits_dedup()
+{
+    sw_write_generated_config();
+
+    foreach (array('cancelled', 'failed') as $terminalState) {
+        $gateway = new FakeShopwareGateway(array('txn_1' => $terminalState));
+        $store = sw_seeded_store();
+        $events = new InMemoryEventStore();
+        $processor = new WebhookProcessor($gateway, $store, $events, static function () {
+            return sw_reverse_client();
+        });
+
+        $body = json_encode(sw_invoice_event('evt_term_' . $terminalState, 'invoice.paid', 'paid'));
+        $sig = sw_signed_header('whsec_sandbox', $body, 1709000000);
+
+        $first = $processor->handle($body, $sig, sw_settings(), 1709000000);
+        assertSameValue(200, $first->statusCode(), $terminalState . ': refused reopen must return non-5xx HTTP 200.');
+        assertSameValue($terminalState, $gateway->states['txn_1'], $terminalState . ': transaction remains terminal.');
+        assertSameValue(0, count($gateway->transitions), $terminalState . ': neither reopen nor markPaid runs.');
+        assertSameValue('payment_review', $store->findByExternalOrderId('10001_0')['status'], $terminalState . ': snapshot records payment_review.');
+        assertTrueValue(isset($gateway->reviews['txn_1']), $terminalState . ': review note recorded.');
+
+        $second = $processor->handle($body, $sig, sw_settings(), 1709000000);
+        assertSameValue(200, $second->statusCode(), $terminalState . ': redelivery returns 200.');
+        assertTrueValue($second->isDuplicate(), $terminalState . ': dedup was committed without retry storm.');
+    }
+}

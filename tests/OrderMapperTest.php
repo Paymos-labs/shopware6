@@ -177,16 +177,21 @@ function test_sw_mapper_no_cross_terminal_fail_after_cancelled()
     assertSameValue('cancelled', $gateway->states['txn_1'], 'The terminal state is left unchanged.');
 }
 
-function test_sw_mapper_recovers_paid_after_cancelled_via_reopen()
+function test_sw_mapper_refuses_to_reopen_cancelled_or_failed_transaction_to_paid()
 {
-    // A cancelled (expired) invoice that is genuinely paid afterwards (reorg / paid
-    // right at expiry) must recover: cancelled->paid is illegal directly, so the
-    // mapper reopens first, then pays.
-    $gateway = new FakeShopwareGateway(array('txn_1' => 'cancelled'));
-    $paid = (new OrderMapper($gateway))->apply(sw_mapper_event('invoice.paid', 'paid'), sw_mapper_row(), false);
+    // Terminal non-paid transactions (cancelled / failed) must never be
+    // automatically reopened and marked paid by a late paid signal.
+    foreach (array('cancelled', 'failed') as $terminalState) {
+        $gateway = new FakeShopwareGateway(array('txn_1' => $terminalState));
+        $paid = (new OrderMapper($gateway))->apply(sw_mapper_event('invoice.paid', 'paid'), sw_mapper_row(), false);
 
-    assertTrueValue($paid, 'A genuine late paid on a cancelled tx must recover to paid.');
-    assertSameValue('paid', $gateway->states['txn_1'], 'The transaction ends paid via reopen+pay.');
+        assertFalseValue($paid, $terminalState . ': late paid must not reopen a terminal transaction.');
+        assertSameValue($terminalState, $gateway->states['txn_1'], $terminalState . ': transaction stays in its terminal state.');
+        assertSameValue(0, count($gateway->transitions), $terminalState . ': neither reopen nor markPaid may run.');
+        assertTrueValue(isset($gateway->reviews['txn_1']), $terminalState . ': manual review reason is persisted.');
+        assertContainsValue($terminalState, $gateway->reviews['txn_1']['reason'], $terminalState . ': review reason names the terminal state.');
+        assertSameValue(1, count($gateway->logs), $terminalState . ': refusal is logged for merchant visibility.');
+    }
 }
 
 function test_sw_mapper_ignores_unknown_event()

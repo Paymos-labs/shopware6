@@ -6,6 +6,7 @@ namespace PaymosPayments\Service;
 
 use Paymos\Client;
 use Paymos\Plugin\AmountGuard;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\InMemoryEventStore;
 
@@ -29,14 +30,19 @@ final class Reconciler
     /** @var callable|null */
     private $clientFactory;
 
+    /** @var callable|null */
+    private $modeResolver;
+
     public function __construct(
         ShopwareGatewayInterface $gateway,
         InvoiceStoreInterface $store,
-        ?callable $clientFactory = null
+        ?callable $clientFactory = null,
+        ?callable $modeResolver = null
     ) {
         $this->gateway = $gateway;
         $this->store = $store;
         $this->clientFactory = $clientFactory;
+        $this->modeResolver = $modeResolver;
     }
 
     /**
@@ -63,6 +69,19 @@ final class Reconciler
                     continue;
                 }
 
+                $salesChannelMode = $this->activeModeForTransaction((string) ($row['transaction_id'] ?? ''), $settings);
+                $action = StatusMapper::invoiceAction('', $this->field($invoice, array('status')));
+                if (!EnvironmentGuard::isSettlementAllowed($row['environment'] ?? null, $salesChannelMode)
+                    && $action !== StatusMapper::ACTION_PAYMENT_COMPLETE) {
+                    $this->gateway->log('Paymos reconcile skipped non-paid invoice due to environment mismatch.', array(
+                        'reason' => 'environment_mismatch',
+                        'paymos_invoice_id' => (string) $row['paymos_invoice_id'],
+                        'attempt_environment' => EnvironmentGuard::normalize($row['environment'] ?? null),
+                        'active_environment' => $salesChannelMode !== '' ? $salesChannelMode : 'disconnected',
+                    ));
+                    continue;
+                }
+
                 // The reconcile path bypasses signature verification and dedup
                 // (the GET is already authenticated), so the in-flight event
                 // store is never exercised; any EventStoreInterface satisfies
@@ -71,7 +90,9 @@ final class Reconciler
                     $this->gateway,
                     $this->store,
                     new InMemoryEventStore(),
-                    $this->clientFactory
+                    $this->clientFactory,
+                    null,
+                    $this->modeResolver
                 ))->applyTrustedInvoice($invoice, $row, $settings, $now);
 
                 if ($applied) {
@@ -94,10 +115,16 @@ final class Reconciler
      */
     private function snapshotMatches(array $row, array $invoice)
     {
-        return $this->matches((string) $row['project_id'], $this->field($invoice, array('project_id')))
-            && $this->matches((string) $row['external_order_id'], $this->field($invoice, array('order', 'external_id')))
-            && $this->amountMatches((string) $row['amount'], $this->field($invoice, array('order', 'amount')))
-            && $this->matches(strtoupper((string) $row['currency']), strtoupper($this->field($invoice, array('order', 'currency'))))
+        if (!array_key_exists('is_test', $invoice)
+            || !EnvironmentGuard::matchesIsTest($invoice['is_test'], $row['environment'] ?? null)) {
+            return false;
+        }
+
+        return $this->matches($row['paymos_invoice_id'] ?? '', $this->field($invoice, array('invoice_id')))
+            && $this->matches($row['project_id'] ?? '', $this->field($invoice, array('project_id')))
+            && $this->matches($row['external_order_id'] ?? '', $this->field($invoice, array('order', 'external_id')))
+            && $this->amountMatches($row['amount'] ?? '', $this->field($invoice, array('order', 'amount')))
+            && $this->matches(strtoupper((string) ($row['currency'] ?? '')), strtoupper($this->field($invoice, array('order', 'currency'))))
             && StatusMapper::invoiceAction('', $this->field($invoice, array('status'))) !== StatusMapper::ACTION_IGNORE;
     }
 
@@ -106,24 +133,57 @@ final class Reconciler
         $expected = trim((string) $expected);
         $actual = trim((string) $actual);
 
-        // Amounts are compared by the OrderMapper/AmountGuard later; here a
-        // loose presence check is enough to decide "worth applying".
-        return $expected === '' || $actual === '' || $expected === $actual;
+        return $expected !== '' && $actual !== '' && $expected === $actual;
     }
 
     /**
-     * Decimal-safe amount pre-screen. The server trims trailing zeros on the
-     * wire ("100.00" -> "100"), so a raw string compare would reject almost
-     * every snapshot (which is always formatted to 2dp) and skip the reconcile.
-     * Compare exactly as AmountGuard/InvoiceReverseVerifier do; absence on
-     * either side is a non-blocking pass (the OrderMapper enforces AmountGuard).
+     * Fail-closed decimal-safe positive amount comparison. The server trims
+     * trailing zeros on the wire ("100.00" -> "100").
      */
     private function amountMatches($expected, $actual)
     {
-        $expected = trim((string) $expected);
-        $actual = trim((string) $actual);
+        $expectedNorm = AmountGuard::normalizeDecimal(trim((string) $expected));
+        $actualNorm = AmountGuard::normalizeDecimal(trim((string) $actual));
+        if ($expectedNorm === null || $expectedNorm === '0' || $expectedNorm[0] === '-') {
+            return false;
+        }
+        if ($actualNorm === null || $actualNorm === '0' || $actualNorm[0] === '-') {
+            return false;
+        }
 
-        return $expected === '' || $actual === '' || AmountGuard::amountsEqual($expected, $actual);
+        return $expectedNorm === $actualNorm;
+    }
+
+    /**
+     * @param array<string, mixed> $settings
+     */
+    private function activeModeForTransaction(string $transactionId, array $settings): string
+    {
+        $salesChannelId = null;
+        if ($transactionId !== '') {
+            $orderContext = $this->gateway->orderContext($transactionId);
+            if (is_array($orderContext) && isset($orderContext['sales_channel_id']) && is_string($orderContext['sales_channel_id'])) {
+                $trimmed = trim($orderContext['sales_channel_id']);
+                if ($trimmed !== '') {
+                    $salesChannelId = $trimmed;
+                }
+            }
+        }
+
+        $resolver = $this->modeResolver;
+        if ($resolver === null && isset($settings['mode_resolver']) && is_callable($settings['mode_resolver'])) {
+            $resolver = $settings['mode_resolver'];
+        }
+
+        if ($resolver !== null) {
+            return EnvironmentGuard::normalize(call_user_func($resolver, $salesChannelId));
+        }
+
+        if (array_key_exists('mode', $settings)) {
+            return EnvironmentGuard::normalize($settings['mode']);
+        }
+
+        return EnvironmentGuard::normalize(Config::fromSettings($settings)->environment());
     }
 
     /**

@@ -99,12 +99,22 @@ final class OrderMapper
                 $this->gateway->log($reason);
                 return false;
             }
-            // Recovery: a transaction that already reached a terminal NON-paid state
-            // (cancelled/failed — e.g. expired then paid in a reorg) has no direct
-            // transition to paid; reopen it first (cancelled/failed -> open is legal),
-            // then pay (open -> paid is legal).
+            // Terminal non-paid transactions (cancelled / failed) must never be
+            // reopened automatically to paid: record manual review and leave the
+            // terminal state intact.
             if (in_array($currentState, self::TERMINAL_STATES, true)) {
-                $this->gateway->reopen($transactionId);
+                $reason = sprintf(
+                    'Paymos payment %s arrived for a terminal (%s) Shopware transaction; automatic reopen to paid is blocked. Manual review required.',
+                    $event->invoiceId(),
+                    $currentState
+                );
+                $this->gateway->paymentReview($transactionId, $event->invoiceId(), $event->status(), $reason);
+                $this->gateway->log($reason, array(
+                    'transaction_id' => $transactionId,
+                    'invoice_id' => $event->invoiceId(),
+                    'current_state' => $currentState,
+                ));
+                return false;
             }
             $this->gateway->markPaid($transactionId);
             $this->gateway->paymentReview($transactionId, $event->invoiceId(), $event->status(), '');

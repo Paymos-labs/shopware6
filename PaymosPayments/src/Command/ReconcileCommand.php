@@ -53,14 +53,21 @@ final class ReconcileCommand extends Command
 
     protected function execute(InputInterface $input, OutputInterface $output): int
     {
-        $settings = $this->credentialStore->settings(array());
+        $credentialStore = $this->credentialStore;
+        $modeResolver = static function (?string $salesChannelId) use ($credentialStore): string {
+            return $credentialStore->mode($salesChannelId);
+        };
+        $settings = $credentialStore->settings(array(
+            'mode' => $credentialStore->mode(null),
+            'mode_resolver' => $modeResolver,
+        ));
         if (!Config::fromSettings($settings)->isConfigured()) {
             $output->writeln('<comment>Paymos is not configured yet; nothing to reconcile.</comment>');
 
             return Command::SUCCESS;
         }
 
-        $reconciled = (new Reconciler($this->gateway, $this->invoiceStore))->run($settings);
+        $reconciled = (new Reconciler($this->gateway, $this->invoiceStore, null, $modeResolver))->run($settings);
         if ($this->refundAdapter !== null) { $this->refundAdapter->run(); }
         $output->writeln(sprintf('<info>Paymos reconcile complete. Orders updated to paid: %d.</info>', $reconciled));
 

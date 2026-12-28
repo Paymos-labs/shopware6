@@ -9,6 +9,7 @@ use Paymos\Exception\DuplicateEventException;
 use Paymos\Exception\EventInProgressException;
 use Paymos\Exception\SignatureMismatchException;
 use Paymos\Exception\TimestampSkewException;
+use Paymos\Plugin\EnvironmentGuard;
 use Paymos\Plugin\InvoiceReverseVerifier;
 use Paymos\Plugin\StatusMapper;
 use Paymos\Webhook\EventStoreInterface;
@@ -45,18 +46,23 @@ final class WebhookProcessor
     private $clientFactory;
     private $refundAdapter;
 
+    /** @var callable|null */
+    private $modeResolver;
+
     public function __construct(
         ShopwareGatewayInterface $gateway,
         InvoiceStoreInterface $invoiceStore,
         EventStoreInterface $eventStore,
         ?callable $clientFactory = null,
-        ?RefundAdapter $refundAdapter = null
+        ?RefundAdapter $refundAdapter = null,
+        ?callable $modeResolver = null
     ) {
         $this->gateway = $gateway;
         $this->invoiceStore = $invoiceStore;
         $this->eventStore = $eventStore;
         $this->clientFactory = $clientFactory;
         $this->refundAdapter = $refundAdapter;
+        $this->modeResolver = $modeResolver;
     }
 
     /**
@@ -182,6 +188,11 @@ final class WebhookProcessor
         $config = Config::fromSettings($settings);
         $this->assertRowMatchesEvent($row, $event, $environment);
 
+        $salesChannelMode = $this->activeModeForTransaction((string) $row['transaction_id'], $settings);
+        if (!EnvironmentGuard::isSettlementAllowed($environment, $salesChannelMode)) {
+            return $this->handleEnvironmentMismatch($event, $row, $environment, $salesChannelMode);
+        }
+
         if (($row['status'] ?? '') === 'payment_review'
             && !in_array(StatusMapper::invoiceAction($event->type(), $event->status()),
                 [StatusMapper::ACTION_PAYMENT_COMPLETE, StatusMapper::ACTION_NOTE_PAID_LATE], true)) {
@@ -199,10 +210,12 @@ final class WebhookProcessor
 
         if ($reverseVerify && $this->requiresReverseVerify($event)) {
             $result = (new InvoiceReverseVerifier($this->client($environment, $settings)))->verify($event, array(
+                'invoice_id' => (string) $row['paymos_invoice_id'],
                 'project_id' => (string) $row['project_id'],
                 'external_order_id' => (string) $row['external_order_id'],
                 'amount' => (string) $row['amount'],
                 'currency' => (string) $row['currency'],
+                'environment' => (string) $environment,
             ));
 
             if (!$result->isVerified()) {
@@ -213,10 +226,7 @@ final class WebhookProcessor
         $this->invoiceStore->assertLocked($row['transaction_id']);
 
         // Nothing leaves a final status on the server (Invoice.IsTerminal), so an
-        // event that arrives after one is an out-of-order redelivery. The mapper
-        // reopens a cancelled/failed transaction on confirming/awaiting — correct
-        // for a transaction Shopware closed while the invoice was still open,
-        // wrong for a stale event on an invoice that already ended. The recorded
+        // event that arrives after one is an out-of-order redelivery. The recorded
         // invoice status decides, and it stays final.
 
         // invoice-late-payment: money crossed the invoice's total AFTER it closed. Shopware 6 core has
@@ -239,10 +249,16 @@ final class WebhookProcessor
         }
 
         $applied = (new OrderMapper($this->gateway))->apply($event, $row, $config->debugLogging());
-        if (StatusMapper::invoiceAction($event->type(), $event->status()) === StatusMapper::ACTION_PAYMENT_COMPLETE
-            && !in_array($this->gateway->transactionState($row['transaction_id']), ['paid', 'refunded', 'refunded_partially', 'chargeback'], true)) {
-            $this->invoiceStore->updateStatus($event->invoiceId(), 'payment_review');
-            throw new \RuntimeException('Paymos payment is awaiting native transaction review.');
+        if (StatusMapper::invoiceAction($event->type(), $event->status()) === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+            $postState = $this->gateway->transactionState($row['transaction_id']);
+            if (in_array($postState, ['cancelled', 'failed'], true)) {
+                $this->invoiceStore->updateStatus($event->invoiceId(), 'payment_review');
+                return false;
+            }
+            if (!in_array($postState, ['paid', 'refunded', 'refunded_partially', 'chargeback'], true)) {
+                $this->invoiceStore->updateStatus($event->invoiceId(), 'payment_review');
+                throw new \RuntimeException('Paymos payment is awaiting native transaction review.');
+            }
         }
         $this->invoiceStore->updateStatus($event->invoiceId(), $event->status());
 
@@ -254,33 +270,107 @@ final class WebhookProcessor
      */
     private function assertRowMatchesEvent(array $row, WebhookEvent $event, $environment)
     {
-        if ((string) $row['environment'] !== (string) $environment) {
+        $rowEnv = EnvironmentGuard::normalize($row['environment'] ?? null);
+        $evtEnv = EnvironmentGuard::normalize($environment);
+        $rowProject = trim((string) ($row['project_id'] ?? ''));
+        $rowExternal = trim((string) ($row['external_order_id'] ?? ''));
+        $rowInvoice = trim((string) ($row['paymos_invoice_id'] ?? ''));
+
+        $evtProject = trim((string) $event->projectId());
+        $evtExternal = trim((string) $event->externalOrderId());
+        $evtInvoice = trim((string) $event->invoiceId());
+
+        if ($rowEnv === '' || $evtEnv === '' || $rowEnv !== $evtEnv) {
             throw new \DomainException('Paymos event environment does not match Shopware invoice snapshot.');
         }
-        if ((string) $row['project_id'] !== '' && $event->projectId() !== '' && (string) $row['project_id'] !== $event->projectId()) {
+        if ($rowProject === '' || $evtProject === '' || $rowProject !== $evtProject) {
             throw new \DomainException('Paymos event project does not match Shopware invoice snapshot.');
         }
-        if ((string) $row['external_order_id'] !== '' && $event->externalOrderId() !== '' && (string) $row['external_order_id'] !== $event->externalOrderId()) {
+        if ($rowExternal === '' || $evtExternal === '' || $rowExternal !== $evtExternal) {
             throw new \DomainException('Paymos event external order does not match Shopware invoice snapshot.');
         }
-        if ((string) $row['paymos_invoice_id'] !== '' && $event->invoiceId() !== '' && (string) $row['paymos_invoice_id'] !== $event->invoiceId()) {
+        if ($rowInvoice === '' || $evtInvoice === '' || $rowInvoice !== $evtInvoice) {
             throw new \DomainException('Paymos event invoice id does not match Shopware invoice snapshot.');
         }
     }
 
     private function assertPayloadEnvironment(WebhookEvent $event, $environment)
     {
-        $isTest = $event->isTest();
-        if ($isTest === null) {
-            return;
+        $payload = $event->toArray();
+        $data = isset($payload['data']) && is_array($payload['data']) ? $payload['data'] : array();
+        if (!array_key_exists('is_test', $data) || !EnvironmentGuard::matchesIsTest($data['is_test'], $environment)) {
+            throw new \DomainException('Paymos webhook payload is missing or mismatched boolean is_test flag.');
+        }
+    }
+
+    /**
+     * Resolve the active Paymos mode for the sales channel owning the matched
+     * transaction, falling back to the global mode in $settings.
+     *
+     * @param array<string, mixed> $settings
+     */
+    private function activeModeForTransaction(string $transactionId, array $settings): string
+    {
+        $salesChannelId = null;
+        $orderContext = $this->gateway->orderContext($transactionId);
+        if (is_array($orderContext) && isset($orderContext['sales_channel_id']) && is_string($orderContext['sales_channel_id'])) {
+            $trimmed = trim($orderContext['sales_channel_id']);
+            if ($trimmed !== '') {
+                $salesChannelId = $trimmed;
+            }
         }
 
-        if ($environment === 'sandbox' && $isTest !== true) {
-            throw new \DomainException('Sandbox webhook payload is not marked as test.');
+        $resolver = $this->modeResolver;
+        if ($resolver === null && isset($settings['mode_resolver']) && is_callable($settings['mode_resolver'])) {
+            $resolver = $settings['mode_resolver'];
         }
-        if ($environment === 'live' && $isTest !== false) {
-            throw new \DomainException('Live webhook payload is marked as test.');
+
+        if ($resolver !== null) {
+            return EnvironmentGuard::normalize(call_user_func($resolver, $salesChannelId));
         }
+
+        if (array_key_exists('mode', $settings)) {
+            return EnvironmentGuard::normalize($settings['mode']);
+        }
+
+        return EnvironmentGuard::normalize(Config::fromSettings($settings)->environment());
+    }
+
+    /**
+     * Fail closed on active-environment mismatch: never call markPaid(), record
+     * manual-review metadata on paid/paid_over events, and return cleanly so the
+     * webhook commits dedup with a non-5xx response (no retry storm).
+     *
+     * @param array<string, mixed> $row
+     */
+    private function handleEnvironmentMismatch(WebhookEvent $event, array $row, $environment, string $salesChannelMode): bool
+    {
+        $transactionId = (string) $row['transaction_id'];
+        $invoiceId = $event->invoiceId() !== '' ? $event->invoiceId() : (string) ($row['paymos_invoice_id'] ?? '');
+        $action = StatusMapper::invoiceAction($event->type(), $event->status());
+
+        $this->gateway->log('Paymos blocked settlement due to environment mismatch.', array(
+            'reason' => 'environment_mismatch',
+            'transaction_id' => $transactionId,
+            'invoice_id' => $invoiceId,
+            'attempt_environment' => EnvironmentGuard::normalize($environment),
+            'active_environment' => $salesChannelMode !== '' ? $salesChannelMode : 'disconnected',
+            'action' => $action,
+        ));
+
+        if ($action === StatusMapper::ACTION_PAYMENT_COMPLETE) {
+            $currentState = $this->gateway->transactionState($transactionId);
+            if (!in_array($currentState, ['paid', 'refunded', 'refunded_partially', 'chargeback'], true)) {
+                $this->gateway->paymentReview(
+                    $transactionId,
+                    $invoiceId,
+                    $event->status(),
+                    EnvironmentGuard::mismatchNote($invoiceId, $environment, $salesChannelMode)
+                );
+            }
+        }
+
+        return false;
     }
 
     private function requiresReverseVerify(WebhookEvent $event)
