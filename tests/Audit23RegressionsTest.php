@@ -224,7 +224,7 @@ function test_sw_bug03_and_bug18_invoice_store_uses_dbal4_array_parameter_type_a
 
 /**
  * Bug #4 & #10: composer.json Store compliance metadata, ~6.5.8 floor,
- * paymos/php-sdk ^1.12.0 requirement, 150-185 char descriptions, valid 128x128 plugin.png <= 30 KB.
+ * paymos/php-sdk ^1.14.2 requirement, 150-185 char descriptions, valid 128x128 plugin.png <= 30 KB.
  */
 function test_sw_bug04_and_bug10_composer_metadata_and_plugin_icon_valid()
 {
@@ -232,7 +232,7 @@ function test_sw_bug04_and_bug10_composer_metadata_and_plugin_icon_valid()
     $composer = json_decode((string) file_get_contents($composerPath), true, 512, JSON_THROW_ON_ERROR);
 
     assertSameValue('~6.5.8 || ~6.6.0 || ~6.7.0', $composer['require']['shopware/core'] ?? null, 'Bug #4: shopware/core floor bumped to ~6.5.8');
-    assertSameValue('^1.12.0', $composer['require']['paymos/php-sdk'] ?? null, 'Bug #10: paymos/php-sdk ^1.12.0 declared in require');
+    assertSameValue('^1.14.2', $composer['require']['paymos/php-sdk'] ?? null, 'Bug #10: paymos/php-sdk ^1.14.2 declared in require');
 
     foreach (['en-GB', 'de-DE'] as $locale) {
         $desc = $composer['extra']['description'][$locale] ?? '';
