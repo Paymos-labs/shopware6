@@ -111,12 +111,46 @@ function test_sw_mapper_keeps_open_on_confirming()
 
 function test_sw_mapper_reopens_after_reorg_regression()
 {
-    // A previously-advanced transaction (not yet paid) returns to awaiting on a
+    // A non-terminal reminded transaction returns to awaiting on a
     // reorg regression event.
-    $gateway = new FakeShopwareGateway(array('txn_1' => 'cancelled'));
+    $gateway = new FakeShopwareGateway(array('txn_1' => 'reminded'));
     (new OrderMapper($gateway))->apply(sw_mapper_event('invoice.awaiting_payment', 'awaiting_payment'), sw_mapper_row(), false);
 
-    assertSameValue('open', $gateway->states['txn_1'], 'Regression reopens a non-paid transaction.');
+    assertSameValue('open', $gateway->states['txn_1'], 'Regression reopens a non-terminal reminded transaction.');
+}
+
+function test_sw_mapper_refuses_to_reopen_terminal_or_partially_paid_states_on_awaiting_or_confirming()
+{
+    // B9-04: awaiting_payment/confirming must never reopen terminal or paid_partially transactions.
+    $blockedStates = array('cancelled', 'failed', 'paid', 'refunded', 'refunded_partially', 'chargeback', 'paid_partially');
+    $events = array(
+        array('invoice.awaiting_payment', 'awaiting_payment'),
+        array('invoice.confirming', 'confirming'),
+    );
+    foreach ($blockedStates as $state) {
+        foreach ($events as $spec) {
+            $gateway = new FakeShopwareGateway(array('txn_1' => $state));
+            $paid = (new OrderMapper($gateway))->apply(sw_mapper_event($spec[0], $spec[1]), sw_mapper_row(), false);
+
+            assertFalseValue($paid, $state . '/' . $spec[0] . ': must not complete payment.');
+            assertSameValue($state, $gateway->states['txn_1'], $state . '/' . $spec[0] . ': state must remain unchanged.');
+            assertSameValue(0, count($gateway->transitions), $state . '/' . $spec[0] . ': reopen must not run.');
+        }
+    }
+
+    // End-to-end B9-04 chain: cancelled/failed + awaiting_payment + invoice.paid must NEVER transition to paid.
+    foreach (array('cancelled', 'failed') as $terminalState) {
+        $gateway = new FakeShopwareGateway(array('txn_1' => $terminalState));
+        $mapper = new OrderMapper($gateway);
+        $mapper->apply(sw_mapper_event('invoice.awaiting_payment', 'awaiting_payment'), sw_mapper_row(), false);
+        assertSameValue($terminalState, $gateway->states['txn_1'], $terminalState . ': awaiting_payment must not reopen.');
+
+        $paid = $mapper->apply(sw_mapper_event('invoice.paid', 'paid'), sw_mapper_row(), false);
+        assertFalseValue($paid, $terminalState . ': subsequent invoice.paid must not mark paid.');
+        assertSameValue($terminalState, $gateway->states['txn_1'], $terminalState . ': order stays terminal.');
+        assertSameValue(0, count($gateway->transitions), $terminalState . ': zero transitions allowed.');
+        assertTrueValue(isset($gateway->reviews['txn_1']), $terminalState . ': manual review must be recorded.');
+    }
 }
 
 function test_sw_mapper_rolls_back_guard_blocks_late_cancel_after_paid()

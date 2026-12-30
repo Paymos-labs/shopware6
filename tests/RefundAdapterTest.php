@@ -758,3 +758,49 @@ function test_sw_refund_summary_fallback_without_refund_summary_and_completed_ov
         assertTrueValue($serverSummary['can_refund_overpayment'], 'Fresh server summary remains authoritative');
     }
 }
+
+function test_sw_refund_foreign_invoice_ignored_and_duplicate_mapping_rejected()
+{
+    list($db, $store, $native, $credentials, $http, $adapter) = sw_refunds();
+
+    // 0 rows -> findPaymentForInvoice returns null while strict paymentForInvoice still throws.
+    assertSameValue(null, $store->findPaymentForInvoice('inv_foreign_sw'), 'R8-A4-05: unknown invoice returns null.');
+    sw_refund_throws(static function () use ($store) {
+        $store->paymentForInvoice('inv_foreign_sw');
+    }, 'refund_unbound_payment_ambiguous');
+
+    // Foreign refund callback returns cleanly with 0 API calls and no unbound observation.
+    $adapter->callback([
+        'data' => [
+            'withdrawal_id' => 'wdr_foreign_sw_1',
+            'invoice_id' => 'inv_foreign_sw',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'other_store_order_1',
+            'is_test' => true,
+        ],
+    ], 'sandbox');
+    assertSameValue([], $http->requests, 'R8-A4-05: foreign refund performs zero API calls.');
+    assertSameValue([], $db->tables['paymos_refund_observation'] ?? [], 'Foreign refund creates zero observations.');
+
+    // Duplicate local mapping (count > 1) -> findPaymentForInvoice and callback both reject with zero API calls.
+    $db->tables['paymos_payment_invoice'] = [
+        ['transaction_id' => str_repeat('a', 32), 'paymos_invoice_id' => 'inv_dup_sw'],
+        ['transaction_id' => str_repeat('d', 32), 'paymos_invoice_id' => 'inv_dup_sw'],
+    ];
+    sw_refund_throws(static function () use ($store) {
+        $store->findPaymentForInvoice('inv_dup_sw');
+    }, 'refund_unbound_payment_ambiguous');
+    sw_refund_throws(static function () use ($adapter) {
+        $adapter->callback([
+            'data' => [
+                'withdrawal_id' => 'wdr_dup_sw_1',
+                'invoice_id' => 'inv_dup_sw',
+                'project_id' => 'prj_123',
+                'mode' => 'full',
+                'is_test' => true,
+            ],
+        ], 'sandbox');
+    }, 'refund_unbound_payment_ambiguous');
+    assertSameValue([], $http->requests, 'Ambiguous local mapping performs zero API calls.');
+}

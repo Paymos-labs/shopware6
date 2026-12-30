@@ -400,11 +400,25 @@ class RefundIntentStore implements RefundIntentStoreInterface, RefundCandidateSt
         return is_array($row) ? $row : null;
     }
 
-    public function paymentForInvoice(string $invoiceId): string
+    public function findPaymentForInvoice(string $invoiceId): ?string
     {
         $rows = $this->db->fetchAllAssociative('SELECT transaction_id FROM paymos_payment_invoice WHERE paymos_invoice_id = ?', [$invoiceId]);
-        if (count($rows) !== 1) { throw new \RuntimeException('refund_unbound_payment_ambiguous'); }
+        if (count($rows) === 0) {
+            return null;
+        }
+        if (count($rows) > 1) {
+            throw new \RuntimeException('refund_unbound_payment_ambiguous');
+        }
         return (string) $rows[0]['transaction_id'];
+    }
+
+    public function paymentForInvoice(string $invoiceId): string
+    {
+        $paymentKey = $this->findPaymentForInvoice($invoiceId);
+        if ($paymentKey === null) {
+            throw new \RuntimeException('refund_unbound_payment_ambiguous');
+        }
+        return $paymentKey;
     }
 
     public function saveUnbound(string $paymentKey, VerifiedRefund $refund): void

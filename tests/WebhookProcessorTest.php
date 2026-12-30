@@ -555,3 +555,76 @@ function test_sw_webhook_refused_terminal_reopen_returns_non_5xx_and_commits_ded
         assertTrueValue($second->isDuplicate(), $terminalState . ': dedup was committed without retry storm.');
     }
 }
+
+function test_sw_webhook_ignores_foreign_refund_with_200_and_commits_dedup()
+{
+    sw_write_generated_config();
+
+    list($db, $store, $native, $credentials, $http, $adapter) = sw_refunds();
+    $apiCalls = 0;
+    $strictAdapter = new \PaymosPayments\Service\RefundAdapter(
+        $store,
+        $native,
+        $credentials,
+        static function () use (&$apiCalls) {
+            $apiCalls++;
+            throw new RuntimeException('Foreign refund must never call Paymos API.');
+        }
+    );
+
+    $dbal = new FakeDbalConnection();
+    $events = new \PaymosPayments\Service\EventStore($dbal);
+    $processor = new WebhookProcessor(
+        new FakeShopwareGateway(),
+        new InMemoryInvoiceStore(),
+        $events,
+        null,
+        $strictAdapter
+    );
+
+    $payload = array(
+        'event_id' => 'evt_sw_foreign_refund_1',
+        'event_type' => 'withdrawal.completed',
+        'version' => 1,
+        'occurred_at' => 1709000000,
+        'data' => array(
+            'withdrawal_id' => 'wdr_foreign_sw_99',
+            'invoice_id' => 'inv_other_platform_99',
+            'project_id' => 'prj_123',
+            'mode' => 'full',
+            'external_order_id' => 'ps_999_0',
+            'status' => 'completed',
+            'is_test' => true,
+        ),
+    );
+    $body = json_encode($payload);
+    $sig = sw_signed_header('whsec_sandbox', $body, 1709000000);
+
+    $first = $processor->handle($body, $sig, sw_settings(), 1709000000);
+    assertSameValue(200, $first->statusCode(), 'R8-A4-05: foreign refund returns HTTP 200.');
+    assertFalseValue($first->isDuplicate(), 'First delivery is not marked duplicate.');
+    assertSameValue(0, $apiCalls, 'Foreign refund performs zero outbound API calls.');
+    assertSameValue(array(), $db->tables['paymos_refund_observation'] ?? array(), 'Foreign refund persists no observation.');
+
+    $second = $processor->handle($body, $sig, sw_settings(), 1709000000);
+    assertSameValue(200, $second->statusCode(), 'Redelivered foreign refund returns HTTP 200.');
+    assertTrueValue($second->isDuplicate(), 'Dedup was committed for foreign refund.');
+    assertSameValue(0, $apiCalls, 'Redelivery performs zero API calls.');
+
+    // Duplicate local mapping still rejects without committing dedup.
+    $db->tables['paymos_payment_invoice'] = array(
+        array('transaction_id' => str_repeat('a', 32), 'paymos_invoice_id' => 'inv_ambig_sw'),
+        array('transaction_id' => str_repeat('e', 32), 'paymos_invoice_id' => 'inv_ambig_sw'),
+    );
+    $ambigPayload = $payload;
+    $ambigPayload['event_id'] = 'evt_sw_ambig_refund_1';
+    $ambigPayload['data']['invoice_id'] = 'inv_ambig_sw';
+    $ambigBody = json_encode($ambigPayload);
+    $ambigSig = sw_signed_header('whsec_sandbox', $ambigBody, 1709000000);
+
+    $ambigFirst = $processor->handle($ambigBody, $ambigSig, sw_settings(), 1709000000);
+    $ambigSecond = $processor->handle($ambigBody, $ambigSig, sw_settings(), 1709000000);
+    assertSameValue(500, $ambigFirst->statusCode(), 'Ambiguous local mapping fails closed.');
+    assertSameValue(500, $ambigSecond->statusCode(), 'Ambiguous local mapping does not commit dedup.');
+    assertSameValue(0, $apiCalls, 'Ambiguous local mapping performs zero API calls.');
+}

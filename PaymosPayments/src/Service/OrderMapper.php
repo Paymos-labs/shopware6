@@ -199,10 +199,15 @@ final class OrderMapper
 
     private function reopenIfNeeded($transactionId, $currentState)
     {
-        // "open" is already the awaiting state and needs no transition. A `paid`
-        // transaction can never reach here for a downgrade action — the roll-back
-        // guard returns early for paid + confirming/awaiting. Shopware also has
-        // no `reopen` transition from `authorized`.
+        // Never reopen terminal or partially-paid transactions (prevents
+        // awaiting_payment/confirming from unlocking a cancelled/failed order
+        // so a subsequent invoice.paid could mark it paid).
+        if ($this->isTerminal($currentState) || $currentState === 'paid_partially') {
+            return;
+        }
+
+        // "open" is already the awaiting state and needs no transition.
+        // Shopware also has no `reopen` transition from `authorized`.
         if ($currentState !== '' && $currentState !== 'open' && $currentState !== 'in_progress' && $currentState !== 'authorized') {
             $this->gateway->reopen($transactionId);
         }

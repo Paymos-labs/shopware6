@@ -287,7 +287,7 @@ final class RefundAdapter implements NativeRefundProjectorInterface
             $intent = $this->store->findByExternalId($data['external_order_id']);
         }
         if ($intent === null) {
-            $this->observeUnbound((string) $data['withdrawal_id'], (string) $data['invoice_id'], $environment, $data);
+            $this->observeUnbound((string) $data['withdrawal_id'], (string) $data['invoice_id'], $environment, $data, true);
             return;
         }
         if ($intent->environment() !== $environment || $intent->invoiceId() !== $data['invoice_id']
@@ -301,9 +301,14 @@ final class RefundAdapter implements NativeRefundProjectorInterface
         $this->reconcile($intent->operationId());
     }
 
-    private function observeUnbound(string $withdrawalId, string $invoiceId, string $environment, array $hint = []): void
+    private function observeUnbound(string $withdrawalId, string $invoiceId, string $environment, array $hint = [], bool $ignoreUnknown = false): void
     {
-        $paymentKey = $this->store->paymentForInvoice($invoiceId);
+        $paymentKey = $ignoreUnknown
+            ? $this->store->findPaymentForInvoice($invoiceId)
+            : $this->store->paymentForInvoice($invoiceId);
+        if ($paymentKey === null) {
+            return;
+        }
         $this->store->withPaymentLock($paymentKey, function () use ($paymentKey, $withdrawalId, $invoiceId, $environment, $hint) {
             $payment = $this->native->payment($paymentKey);
             if ($payment['environment'] !== $environment || $payment['paymos_invoice_id'] !== $invoiceId
